@@ -2,20 +2,19 @@
 Mini-Minitab: ứng dụng vẽ Boxplot bằng Python.
 
 Cài thư viện:
-    pip install pandas matplotlib openpyxl tksheet
+    pip install pandas matplotlib openpyxl
 
 Chạy:
     python boxplot_app.py
 """
-import ctypes
+import csv
 import io
 import json
 import math
 import os
 import re
-import sys
 import tkinter as tk
-from functools import lru_cache
+import warnings
 from pathlib import Path
 from statistics import NormalDist
 from tkinter import ttk, filedialog, messagebox, colorchooser, simpledialog
@@ -31,7 +30,6 @@ from matplotlib.patches import Patch
 from matplotlib.cbook import boxplot_stats
 from matplotlib.ticker import MultipleLocator, FormatStrFormatter, AutoMinorLocator, PercentFormatter
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
-from tksheet import Sheet
 
 APP_DIR = Path.home() / ".mini_minitab_boxplot"   # nơi lưu profile + cài đặt app
 PROFILE_VARS = [   # các biến giao diện được lưu trong profile
@@ -46,7 +44,7 @@ PROFILE_VARS = [   # các biến giao diện được lưu trong profile
     "chart_type", "bar_stat", "err_mode", "bar_labels", "bins", "hist_stat", "hist_norm", "kde_fill",
     "reg_line", "reg_ci", "reg_eq", "pt_size", "pt_alpha", "cmap_name", "line_markers", "line_smooth",
     "ctrl_zones", "pareto_top", "pie_donut", "panel_mode", "panel_cols", "panel_share",
-    "auto_outliers", "auto_extremes", "auto_arrow", "annot_fs", "xmin", "xmax", "merge_y_group",
+    "auto_outliers", "auto_extremes", "auto_arrow", "annot_fs", "xmin", "xmax", "hide_caps",
 ]
 PROFILE_COLORS = ("edge_color", "out_color", "rl_color")
 MPL_NEW = tuple(int(x) for x in matplotlib.__version__.split(".")[:2]) >= (3, 10)
@@ -162,7 +160,7 @@ VAR_RULES = {
     "out_shape": {"box"}, "out_size": {"box"},
     "var_mean": {"box", "violin", "strip"}, "mean_shape": {"box", "violin", "strip"},
     "var_points": {"box", "violin", "bar", "interval"},
-    "var_notch": {"box"}, "var_horizontal": GROUP_CHARTS,
+    "var_notch": {"box"}, "hide_caps": {"box"}, "var_horizontal": GROUP_CHARTS,
     "violin_on": {"box", "strip"}, "show_n": GROUP_CHARTS, "label_rows": {"box"},
     "hatch_mode": GROUP_CHARTS | {"pareto"}, "connect_mode": GROUP_CHARTS,
     "bar_stat": {"bar"}, "err_mode": {"interval", "bar"}, "bar_labels": {"bar"},
@@ -242,7 +240,6 @@ def t_cdf(t, df):
     return 1.0 - tail if t > 0 else tail
 
 
-@lru_cache(maxsize=256)
 def t_ppf(p, df):
     """Phân vị Student-t (nghịch đảo CDF) bằng chia đôi; không cần scipy."""
     lo, hi = -1e4, 1e4
@@ -335,6 +332,980 @@ def sorted_list(items):
         return sorted(
             items, key=lambda t: tuple(map(str, t)) if isinstance(t, tuple) else str(t)
         )
+
+
+MAX_SHEET_ROWS = 30000
+MAX_SHEET_COLS = 200
+DATE_RE = re.compile(r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}([ T]\d{1,2}:\d{2}(:\d{2})?)?$")
+
+
+def parse_num(text):
+    """Chuỗi -> số thực; hiểu dấu phẩy thập phân kiểu Việt Nam. Trả về None nếu không phải số."""
+    t = str(text).strip().replace("\u00a0", "").replace(" ", "").replace("−", "-")
+    if not t:
+        return None
+    if "," in t and "." in t:
+        if t.rfind(",") > t.rfind("."):           # 1.234,5
+            t = t.replace(".", "").replace(",", ".")
+        else:                                      # 1,234.5
+            t = t.replace(",", "")
+    elif "," in t:
+        parts = t.split(",")
+        if len(parts) == 2:                        # 10,5
+            t = parts[0] + "." + parts[1]
+        elif all(len(x) == 3 for x in parts[1:]):  # 1,234,567
+            t = "".join(parts)
+        else:
+            return None
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return None if math.isinf(v) else v
+
+
+def _parse_dates(vals):
+    """Ngày bắt đầu bằng năm (2026-01-02) đọc theo năm-tháng-ngày; dạng khác (02/01/2026) đọc ngày trước."""
+    out = [pd.NaT] * len(vals)
+    for year_first in (True, False):
+        idx = [i for i, v in enumerate(vals) if v and bool(re.match(r"^\d{4}", v)) == year_first]
+        if not idx:
+            continue
+        part = pd.Series([vals[i] for i in idx], dtype=object)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                parsed = pd.to_datetime(part, errors="coerce", dayfirst=not year_first, format="mixed")
+            except (TypeError, ValueError):
+                parsed = pd.to_datetime(part, errors="coerce", dayfirst=not year_first)
+        for i, ts in zip(idx, parsed):
+            out[i] = ts
+    return pd.Series(out)
+
+
+def infer_column(vals):
+    """vals: danh sách chuỗi. Trả về (Series, kiểu) với kiểu ∈ num / date / text / empty."""
+    vals = [str(v).strip() for v in vals]
+    nonblank = [v for v in vals if v != ""]
+    if not nonblank:      # cột còn trống hoàn toàn: để dạng chữ để không lọt vào danh sách biến Y
+        return pd.Series([None] * len(vals), dtype=object), "empty"
+    nums = [parse_num(v) for v in vals]
+    ok = sum(1 for v, x in zip(vals, nums) if v != "" and x is not None)
+    if ok >= 0.9 * len(nonblank):
+        return pd.Series([np.nan if x is None else x for x in nums], dtype=float), "num"
+    if sum(1 for v in nonblank if DATE_RE.match(v)) >= 0.9 * len(nonblank):
+        dt = _parse_dates(vals)
+        if dt.notna().sum() >= 0.9 * len(nonblank):
+            return dt, "date"
+    return pd.Series([v if v != "" else None for v in vals], dtype=object), "text"
+
+
+def format_cell(v):
+    """Giá trị của DataFrame -> chữ hiển thị trong worksheet."""
+    try:
+        if v is None or pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, (pd.Timestamp, np.datetime64)):
+        ts = pd.Timestamp(v)
+        return ts.strftime("%Y-%m-%d") if (ts.hour, ts.minute, ts.second) == (0, 0, 0) \
+            else ts.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(v, (bool, np.bool_)):
+        return str(bool(v))
+    if isinstance(v, (int, np.integer)):
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
+        v = float(v)
+        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else f"{v:.12g}"
+    return str(v)
+
+
+def parse_table_text(text):
+    """Văn bản clipboard (Excel: cột cách nhau bằng Tab) -> danh sách dòng các ô."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return []
+    if "\t" in text:
+        delim = "\t"
+    elif all(";" in ln for ln in lines):
+        delim = ";"
+    else:
+        delim = "\t"       # một cột: không tách theo dấu phẩy để khỏi cắt nhầm số thập phân
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    while rows and all(c.strip() == "" for c in rows[-1]):
+        rows.pop()
+    return rows
+
+
+def unique_name(name, taken, default):
+    name = str(name).strip() or default
+    base, k = name, 2
+    while name in taken:
+        name = f"{base}_{k}"
+        k += 1
+    return name
+
+
+def read_table_file(path):
+    """Đọc CSV / Excel thành DataFrame."""
+    if path.lower().endswith(".csv"):
+        try:
+            return pd.read_csv(path)
+        except UnicodeDecodeError:
+            return pd.read_csv(path, encoding="latin-1")
+    return pd.read_excel(path)
+
+
+class SheetModel:
+    """Dữ liệu worksheet: tên cột + các dòng chữ (như Excel). Không phụ thuộc giao diện."""
+
+    def __init__(self, ncols=5, nrows=30):
+        self.reset(ncols, nrows)
+
+    def reset(self, ncols=5, nrows=30, keep_history=False):
+        self.cols = [f"C{i + 1}" for i in range(ncols)]
+        self.rows = [[""] * ncols for _ in range(nrows)]
+        if not keep_history:
+            self._undo, self._redo = [], []
+
+    @property
+    def nrows(self):
+        return len(self.rows)
+
+    @property
+    def ncols(self):
+        return len(self.cols)
+
+    # ---- hoàn tác / làm lại
+    def _state(self):
+        return list(self.cols), [r[:] for r in self.rows]
+
+    def snapshot(self):
+        if self.nrows * self.ncols > 600000:     # bảng quá lớn: bỏ hoàn tác cho nhẹ
+            return
+        self._undo.append(self._state())
+        del self._undo[:-60]
+        self._redo.clear()
+
+    def _drop_snapshot(self):
+        if self._undo:
+            self._undo.pop()
+
+    def undo(self):
+        if not self._undo:
+            return False
+        self._redo.append(self._state())
+        self.cols, self.rows = self._undo.pop()
+        return True
+
+    def redo(self):
+        if not self._redo:
+            return False
+        self._undo.append(self._state())
+        self.cols, self.rows = self._redo.pop()
+        return True
+
+    # ---- kích thước
+    def _new_name(self):
+        i = self.ncols + 1
+        while f"C{i}" in self.cols:
+            i += 1
+        return f"C{i}"
+
+    def ensure(self, nrows=0, ncols=0):
+        if ncols > MAX_SHEET_COLS or nrows > MAX_SHEET_ROWS:
+            raise ValueError(f"Worksheet tối đa {MAX_SHEET_ROWS:,} dòng × {MAX_SHEET_COLS} cột")
+        while self.ncols < ncols:
+            self.cols.append(self._new_name())
+        for row in self.rows:
+            if len(row) < self.ncols:
+                row.extend([""] * (self.ncols - len(row)))
+        while self.nrows < nrows:
+            self.rows.append([""] * self.ncols)
+
+    def ensure_tail(self):
+        """Luôn có một dòng trống ở cuối để nhập tiếp."""
+        if not self.rows or any(v.strip() for v in self.rows[-1]):
+            self.rows.append([""] * self.ncols)
+
+    def data_rows(self):
+        n = self.nrows
+        while n > 0 and not any(v.strip() for v in self.rows[n - 1]):
+            n -= 1
+        return n
+
+    # ---- chỉnh sửa
+    def set_cell(self, r, c, text):
+        text = "" if text is None else str(text)
+        self.ensure(r + 1, c + 1)
+        if self.rows[r][c] == text:
+            return False
+        self.snapshot()
+        self.rows[r][c] = text
+        return True
+
+    def insert_rows(self, at, n=1):
+        at = max(0, min(at, self.nrows))
+        if self.nrows + n > MAX_SHEET_ROWS:
+            raise ValueError(f"Worksheet tối đa {MAX_SHEET_ROWS:,} dòng × {MAX_SHEET_COLS} cột")
+        self.snapshot()
+        for _ in range(n):
+            self.rows.insert(at, [""] * self.ncols)
+        return at
+
+    def delete_rows(self, idxs):
+        idxs = sorted({i for i in idxs if 0 <= i < self.nrows}, reverse=True)
+        if not idxs:
+            return 0
+        self.snapshot()
+        for i in idxs:
+            del self.rows[i]
+        self.ensure_tail()
+        return len(idxs)
+
+    def insert_col(self, at, name=None):
+        at = max(0, min(at, self.ncols))
+        if self.ncols + 1 > MAX_SHEET_COLS:
+            raise ValueError(f"Worksheet tối đa {MAX_SHEET_ROWS:,} dòng × {MAX_SHEET_COLS} cột")
+        self.snapshot()
+        name = unique_name(name or "", self.cols, self._new_name())
+        self.cols.insert(at, name)
+        for row in self.rows:
+            row.insert(at, "")
+        return name
+
+    def delete_col(self, c):
+        if self.ncols <= 1 or not 0 <= c < self.ncols:
+            return False
+        self.snapshot()
+        del self.cols[c]
+        for row in self.rows:
+            del row[c]
+        return True
+
+    def rename_col(self, c, name):
+        if not 0 <= c < self.ncols:
+            return None
+        others = [x for i, x in enumerate(self.cols) if i != c]
+        new = unique_name(name, others, f"C{c + 1}")
+        if new == self.cols[c]:
+            return new
+        self.snapshot()
+        self.cols[c] = new
+        return new
+
+    def clear_cells(self, cells):
+        cells = [(r, c) for r, c in cells if 0 <= r < self.nrows and 0 <= c < self.ncols
+                 and self.rows[r][c] != ""]
+        if not cells:
+            return 0
+        self.snapshot()
+        for r, c in cells:
+            self.rows[r][c] = ""
+        return len(cells)
+
+    def clear_all(self):
+        self.snapshot()
+        self.rows = [[""] * self.ncols for _ in range(30)]
+
+    def paste(self, r0, c0, text):
+        cells = parse_table_text(text)
+        if not cells:
+            return 0, 0
+        width = max(len(r) for r in cells)
+        self.snapshot()
+        try:
+            self.ensure(r0 + len(cells), c0 + width)
+        except ValueError:
+            self._drop_snapshot()
+            raise
+        for i, row in enumerate(cells):
+            for j, v in enumerate(row):
+                self.rows[r0 + i][c0 + j] = v
+        return len(cells), width
+
+    def copy_rows(self, rows):
+        buf = io.StringIO()
+        w = csv.writer(buf, delimiter="\t", lineterminator="\n")
+        for r in rows:
+            w.writerow(self.rows[r])
+        return buf.getvalue().rstrip("\n")
+
+    def sort_by(self, c, ascending=True):
+        if not 0 <= c < self.ncols:
+            return False
+        self.snapshot()
+
+        def key(row):
+            v = row[c].strip()
+            x = parse_num(v)
+            return (0, x, "") if x is not None else (1, 0.0, v.lower())
+
+        data = [r for r in self.rows if any(v.strip() for v in r)]
+        blanks = [r for r in self.rows if not any(v.strip() for v in r)]
+        has = [r for r in data if r[c].strip()]
+        empty = [r for r in data if not r[c].strip()]
+        has.sort(key=key, reverse=not ascending)
+        self.rows = has + empty + blanks
+        return True
+
+    # ---- nạp / xuất
+    def load_df(self, df):
+        if len(df.columns) > MAX_SHEET_COLS or len(df) > MAX_SHEET_ROWS:
+            raise ValueError(f"Worksheet tối đa {MAX_SHEET_ROWS:,} dòng × {MAX_SHEET_COLS} cột")
+        names = []
+        for j, col in enumerate(df.columns):
+            names.append(unique_name(col, names, f"C{j + 1}"))
+        cols_vals = [[format_cell(v) for v in df.iloc[:, j].tolist()] for j in range(len(names))]
+        self.cols = names
+        self.rows = [[cols_vals[j][i] for j in range(len(names))] for i in range(len(df))]
+        self._undo, self._redo = [], []
+        if not self.cols:
+            self.reset()
+        self.ensure_tail()
+
+    def load_text_table(self, text, header=True):
+        cells = parse_table_text(text)
+        if not cells:
+            return False
+        width = max(len(r) for r in cells)
+        if width > MAX_SHEET_COLS or len(cells) > MAX_SHEET_ROWS:
+            raise ValueError(f"Worksheet tối đa {MAX_SHEET_ROWS:,} dòng × {MAX_SHEET_COLS} cột")
+        cells = [r + [""] * (width - len(r)) for r in cells]
+        self.snapshot()
+        if header:
+            names = []
+            for j, v in enumerate(cells[0]):
+                names.append(unique_name(v, names, f"C{j + 1}"))
+            self.cols, self.rows = names, cells[1:]
+        else:
+            self.cols, self.rows = [f"C{j + 1}" for j in range(width)], cells
+        self.ensure_tail()
+        return True
+
+    def to_dataframe(self):
+        """Trả về (DataFrame có kiểu cột đã nhận dạng, thông tin từng cột)."""
+        n = self.data_rows()
+        data, info = {}, {}
+        for j, name in enumerate(self.cols):
+            vals = [self.rows[i][j].strip() for i in range(n)]
+            ser, kind = infer_column(vals)
+            bad = 0
+            if kind == "num":
+                bad = sum(1 for v, x in zip(vals, ser) if v != "" and np.isnan(x))
+            data[name] = ser
+            info[name] = dict(kind=kind, bad=bad)
+        return pd.DataFrame(data, columns=list(self.cols)), info
+
+    def save_csv(self, path, delimiter=","):
+        n = self.data_rows()
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f, delimiter=delimiter, lineterminator="\r\n")
+            w.writerow(self.cols)
+            for i in range(n):
+                w.writerow(self.rows[i])
+
+
+class WorksheetWindow(tk.Toplevel):
+    """Worksheet: gõ / dán dữ liệu trực tiếp; biểu đồ ở cửa sổ chính cập nhật theo."""
+
+    ICONS = {"num": "🔢", "date": "📅", "text": "🔤", "empty": "▫"}
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.model = app.sheet
+        self.title("Worksheet – nhập / sửa dữ liệu")
+        self.geometry("940x600")
+        self.cur = [0, 0]            # (dòng, cột) của ô hiện tại
+        self.sel_col = None
+        self._entry = self._edit_var = self._edit_cell = None
+        self._after_id = None
+        self._widths = {}
+        self._build()
+        app._sheet_info = self.model.to_dataframe()[1]
+        self.refresh()
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.tree.focus_set()
+
+    # ------------------------------------------------------------- dựng giao diện
+    def _build(self):
+        menubar = tk.Menu(self)
+        m_file = tk.Menu(menubar, tearoff=0)
+        m_file.add_command(label="Bảng trống mới", command=self.new_blank)
+        m_file.add_command(label="Nhập từ file CSV / Excel…", command=self.app.open_file)
+        m_file.add_command(label="Dán clipboard thành bảng mới…", command=self.paste_table)
+        m_file.add_separator()
+        m_file.add_command(label="Lưu CSV (dấu phẩy)…", command=lambda: self.save_csv(","))
+        m_file.add_command(label="Lưu CSV (dấu chấm phẩy – Excel tiếng Việt)…", command=lambda: self.save_csv(";"))
+        m_file.add_command(label="Lưu Excel (.xlsx)…", command=self.save_xlsx)
+        m_file.add_separator()
+        m_file.add_command(label="Đóng", command=self.close)
+        menubar.add_cascade(label="Tệp", menu=m_file)
+        m_edit = tk.Menu(menubar, tearoff=0)
+        m_edit.add_command(label="Hoàn tác   Ctrl+Z", command=self.undo)
+        m_edit.add_command(label="Làm lại   Ctrl+Y", command=self.redo)
+        m_edit.add_separator()
+        m_edit.add_command(label="Cắt   Ctrl+X", command=lambda: self.copy(cut=True))
+        m_edit.add_command(label="Sao chép   Ctrl+C", command=self.copy)
+        m_edit.add_command(label="Dán   Ctrl+V", command=self.paste)
+        m_edit.add_command(label="Xoá nội dung   Delete", command=self.clear_selected)
+        m_edit.add_command(label="Chọn tất cả dòng   Ctrl+A", command=self.select_all)
+        menubar.add_cascade(label="Sửa", menu=m_edit)
+        m_rc = tk.Menu(menubar, tearoff=0)
+        self._menu_rc(m_rc)
+        menubar.add_cascade(label="Dòng / Cột", menu=m_rc)
+        self.config(menu=menubar)
+
+        bar = ttk.Frame(self)
+        bar.pack(fill=tk.X, padx=6, pady=(6, 2))
+        for text, cmd in [("↶", self.undo), ("↷", self.redo), ("➕ Dòng", self.add_row),
+                          ("➖ Dòng", self.del_rows), ("➕ Cột", self.add_col), ("➖ Cột", self.del_col),
+                          ("✏️ Tên cột", self.rename_col), ("A→Z", lambda: self.sort(True)),
+                          ("Z→A", lambda: self.sort(False)), ("📋 Dán", self.paste)]:
+            ttk.Button(bar, text=text, command=cmd, width=8 if len(text) > 2 else 3).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bar, text="▶ Cập nhật ngay", command=self.push_now).pack(side=tk.RIGHT)
+        ttk.Checkbutton(bar, text="Tự cập nhật biểu đồ", variable=self.app.sheet_auto).pack(side=tk.RIGHT, padx=8)
+
+        body = ttk.Frame(self)
+        body.pack(fill=tk.BOTH, expand=True, padx=6)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(body, show="tree headings", selectmode="extended")
+        vs = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        hs = ttk.Scrollbar(body, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(
+            yscrollcommand=lambda a, b: (vs.set(a, b), self.after_idle(self._place_cursor)),
+            xscrollcommand=lambda a, b: (hs.set(a, b), self.after_idle(self._place_cursor)))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        self.lbl_info = ttk.Label(self, anchor="w", foreground="gray")
+        self.lbl_info.pack(fill=tk.X, padx=8, pady=(2, 6))
+
+        self._edges = [tk.Frame(self.tree, bg="#1a73e8") for _ in range(4)]    # khung ô hiện tại
+        self._ctx = tk.Menu(self.tree, tearoff=0)
+        self._menu_rc(self._ctx)
+
+        t = self.tree
+        t.bind("<Button-1>", self._on_click, add="+")
+        t.bind("<Double-1>", self._on_double)
+        t.bind("<Key>", self._on_key)
+        t.bind("<Control-c>", lambda e: self.copy())
+        t.bind("<Control-x>", lambda e: self.copy(cut=True))
+        t.bind("<Control-v>", lambda e: self.paste())
+        t.bind("<Control-z>", lambda e: self.undo())
+        t.bind("<Control-y>", lambda e: self.redo())
+        t.bind("<Control-a>", lambda e: self.select_all())
+        t.bind("<Button-3>", self._on_right_click)
+        t.bind("<Button-2>", self._on_right_click)
+        t.bind("<Configure>", lambda e: self.after_idle(self._place_cursor))
+
+    def _menu_rc(self, menu):
+        menu.add_command(label="Thêm dòng bên dưới", command=self.add_row)
+        menu.add_command(label="Xoá dòng đã chọn", command=self.del_rows)
+        menu.add_separator()
+        menu.add_command(label="Thêm cột bên phải…", command=self.add_col)
+        menu.add_command(label="Xoá cột hiện tại", command=self.del_col)
+        menu.add_command(label="Đổi tên cột…", command=self.rename_col)
+        menu.add_separator()
+        menu.add_command(label="Sắp xếp theo cột này: tăng dần", command=lambda: self.sort(True))
+        menu.add_command(label="Sắp xếp theo cột này: giảm dần", command=lambda: self.sort(False))
+        menu.add_separator()
+        menu.add_command(label="Xoá toàn bộ dữ liệu", command=self.clear_all)
+
+    # ------------------------------------------------------------- hiển thị
+    def _head_text(self, j):
+        name = self.model.cols[j]
+        kind = self.app._sheet_info.get(name, {}).get("kind", "")
+        return f"{self.ICONS.get(kind, '')} {name}".strip()
+
+    def refresh(self):
+        m, tree = self.model, self.tree
+        m.ensure_tail()
+        self.cur[0] = max(0, min(self.cur[0], m.nrows - 1))
+        self.cur[1] = max(0, min(self.cur[1], m.ncols - 1))
+        try:
+            old = tree.cget("columns")
+            old = old.split() if isinstance(old, str) else list(old)
+        except Exception:
+            old = []
+        for j, cid in enumerate(old):
+            try:
+                self._widths[j] = int(tree.column(cid, "width"))
+            except (tk.TclError, ValueError):
+                pass
+        yv = tree.yview()
+        top = yv[0] if yv else 0.0
+        tree.delete(*tree.get_children())
+        cols = [f"c{j}" for j in range(m.ncols)]
+        tree.configure(columns=cols, displaycolumns="#all")
+        tree.heading("#0", text="Dòng")
+        tree.column("#0", width=56, minwidth=40, stretch=False, anchor="e")
+        for j, cid in enumerate(cols):
+            tree.heading(cid, text=self._head_text(j), command=lambda j=j: self._select_col(j))
+            tree.column(cid, width=self._widths.get(j, min(220, max(90, 9 * len(m.cols[j]) + 36))),
+                        minwidth=50, stretch=False, anchor="w")
+        for i, row in enumerate(m.rows):
+            tree.insert("", "end", iid=str(i), text=str(i + 2), values=row)
+        tree.yview_moveto(top)
+        self._select_row_only(self.cur[0])
+        self._update_info()
+        self.after_idle(self._place_cursor)
+
+    def refresh_headings(self):
+        for j in range(self.model.ncols):
+            self.tree.heading(f"c{j}", text=self._head_text(j))
+
+    def _update_info(self):
+        info = self.app._sheet_info
+        name = self.model.cols[self.cur[1]] if self.cur[1] < self.model.ncols else ""
+        txt = (f"{self.model.data_rows()} dòng × {self.model.ncols} cột   |   ô hiện tại: dòng {self.cur[0] + 2}, "
+               f"cột “{name}”   |   số ở cột trái = số dòng kiểu Excel (khớp nhãn #dòng trên biểu đồ)")
+        bad = [f"{k}: {v['bad']} ô không phải số" for k, v in info.items() if v.get("bad")]
+        if bad:
+            txt += "   |   ⚠ " + "; ".join(bad[:3])
+        self.lbl_info.config(text=txt)
+
+    def _select_row_only(self, r):
+        iid = str(r)
+        if self.tree.exists(iid):
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+
+    def _cell_bbox(self, r, c):
+        iid = str(r)
+        if not self.tree.exists(iid):
+            return None
+        try:
+            return self.tree.bbox(iid, f"#{c + 1}") or None
+        except tk.TclError:
+            return None
+
+    def _hide_cursor(self):
+        for fr in self._edges:
+            fr.place_forget()
+
+    def _place_cursor(self):
+        try:       # có thể chạy sau khi cửa sổ vừa đóng → bỏ qua lỗi widget đã huỷ
+            bb = None if self._entry is not None else self._cell_bbox(*self.cur)
+            if not bb:
+                self._hide_cursor()
+                return
+            x, y, w, h = bb
+            t = 2
+            for fr, (bx, by, bw, bh) in zip(self._edges, [(x, y, w, t), (x, y + h - t, w, t),
+                                                          (x, y, t, h), (x + w - t, y, t, h)]):
+                fr.place(x=bx, y=by, width=bw, height=bh)
+                fr.tkraise()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------- đồng bộ với app
+    def notify(self, immediate=False):
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        if immediate:
+            self.push()
+        else:
+            self._after_id = self.after(450, self.push)
+
+    def push(self):
+        self._after_id = None
+        if self.app.sheet_auto.get():
+            self.app._sheet_changed()
+        else:
+            self.app._sheet_info = self.model.to_dataframe()[1]
+        self.refresh_headings()
+        self._update_info()
+
+    def push_now(self):
+        self.commit_edit()
+        self.app._sheet_changed()
+        self.refresh_headings()
+        self._update_info()
+
+    def close(self):
+        self.commit_edit()
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        self.app._sheet_changed()
+        self.app.sheet_win = None
+        self.destroy()
+
+    # ------------------------------------------------------------- chọn ô, di chuyển
+    @staticmethod
+    def _col_index(col):
+        if not col or not col.startswith("#"):
+            return None
+        try:
+            n = int(col[1:])
+        except ValueError:
+            return None
+        return n - 1 if n >= 1 else None
+
+    def selected_rows(self):
+        return sorted(int(i) for i in self.tree.selection())
+
+    def _select_col(self, j):
+        self.sel_col = j
+        self.cur[1] = j
+        self._update_info()
+        self.after_idle(self._place_cursor)
+
+    def _on_click(self, event):
+        self.commit_edit()
+        region = self.tree.identify_region(event.x, event.y)
+        j = self._col_index(self.tree.identify_column(event.x))
+        if region == "heading":
+            if j is not None:
+                self._select_col(j)
+            return None
+        if region in ("cell", "tree"):
+            iid = self.tree.identify_row(event.y)
+            if iid:
+                self.cur = [int(iid), self.cur[1] if j is None else j]
+                self.sel_col = None
+                self._update_info()
+                self.after_idle(self._place_cursor)
+        return None
+
+    def _on_double(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        j = self._col_index(self.tree.identify_column(event.x))
+        if region == "heading":
+            if j is not None:
+                self.rename_col(j)
+        elif region == "cell":
+            self.start_edit()
+        return "break"
+
+    def _on_right_click(self, event):
+        self._on_click(event)
+        try:
+            self._ctx.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._ctx.grab_release()
+
+    def _on_key(self, event):
+        if self._entry is not None or event.state & 0xC:
+            return None
+        k = event.keysym
+        moves = {"Up": (-1, 0), "Down": (1, 0), "Left": (0, -1), "Right": (0, 1),
+                 "Tab": (0, 1), "ISO_Left_Tab": (0, -1)}
+        if k in moves:
+            self.move(*moves[k])
+            return "break"
+        if k in ("Return", "KP_Enter", "F2"):
+            self.start_edit()
+            return "break"
+        if k in ("Delete", "BackSpace"):
+            self.clear_selected()
+            return "break"
+        if k == "Home":
+            self.move_to(self.cur[0], 0)
+            return "break"
+        if k == "End":
+            self.move_to(self.cur[0], self.model.ncols - 1)
+            return "break"
+        if event.char and event.char.isprintable():
+            self.start_edit(initial=event.char)
+            return "break"
+        return None
+
+    def move(self, dr, dc):
+        r, c = self.cur
+        r2 = max(0, r + dr)
+        c2 = min(max(c + dc, 0), self.model.ncols - 1)
+        if r2 >= self.model.nrows:
+            try:
+                self.model.ensure(r2 + 1, self.model.ncols)
+            except ValueError as e:
+                messagebox.showwarning("Quá lớn", str(e), parent=self)
+                return
+            self.refresh()
+        self.move_to(r2, c2)
+
+    def move_to(self, r, c):
+        self.cur = [r, c]
+        self.sel_col = None
+        self._select_row_only(r)
+        iid = str(r)
+        if self.tree.exists(iid):
+            self.tree.see(iid)
+        self._update_info()
+        self.after_idle(self._place_cursor)
+
+    # ------------------------------------------------------------- sửa ô
+    def start_edit(self, initial=None):
+        self.commit_edit()
+        r, c = self.cur
+        iid = str(r)
+        if not self.tree.exists(iid):
+            return
+        self.tree.see(iid)
+        self.update_idletasks()
+        bb = self.tree.bbox(iid, f"#{c + 1}")
+        if not bb:
+            return
+        x, y, w, h = bb
+        var = tk.StringVar(value=initial if initial is not None else self.model.rows[r][c])
+        e = ttk.Entry(self.tree, textvariable=var)
+        e.place(x=x, y=y, width=max(w, 70), height=h)
+        e.focus_set()
+        if initial is None:
+            e.select_range(0, tk.END)
+        e.icursor(tk.END)
+        e.bind("<Return>", lambda ev: self.finish_edit(1, 0))
+        e.bind("<KP_Enter>", lambda ev: self.finish_edit(1, 0))
+        e.bind("<Tab>", lambda ev: self.finish_edit(0, 1))
+        e.bind("<ISO_Left_Tab>", lambda ev: self.finish_edit(0, -1))
+        e.bind("<Down>", lambda ev: self.finish_edit(1, 0))
+        e.bind("<Up>", lambda ev: self.finish_edit(-1, 0))
+        e.bind("<Escape>", lambda ev: self.cancel_edit())
+        e.bind("<FocusOut>", lambda ev: self.commit_edit())
+        self._entry, self._edit_var, self._edit_cell = e, var, (r, c)
+        self._hide_cursor()
+
+    def commit_edit(self):
+        e = self._entry
+        if e is None:
+            return
+        text = self._edit_var.get()
+        r, c = self._edit_cell
+        self._entry = None
+        e.destroy()
+        try:
+            changed = self.model.set_cell(r, c, text)
+        except ValueError as ex:
+            messagebox.showwarning("Quá lớn", str(ex), parent=self)
+            return
+        if changed:
+            self._cell_changed(r, c, text)
+            self.notify()
+        self.after_idle(self._place_cursor)
+
+    def cancel_edit(self):
+        e = self._entry
+        self._entry = None
+        if e is not None:
+            e.destroy()
+        self.tree.focus_set()
+        self.after_idle(self._place_cursor)
+        return "break"
+
+    def finish_edit(self, dr, dc):
+        self.commit_edit()
+        self.tree.focus_set()
+        self.move(dr, dc)
+        return "break"
+
+    def _cell_changed(self, r, c, text):
+        iid = str(r)
+        if self.tree.exists(iid):
+            self.tree.set(iid, f"c{c}", text)
+        if r == self.model.nrows - 1 and text.strip():     # nhập vào dòng cuối → thêm dòng trống
+            self.model.ensure_tail()
+            n = self.model.nrows - 1
+            self.tree.insert("", "end", iid=str(n), text=str(n + 2), values=self.model.rows[n])
+
+    # ------------------------------------------------------------- sao chép / dán / xoá
+    def copy(self, cut=False):
+        self.commit_edit()
+        rows = self.selected_rows()
+        if len(rows) > 1:
+            text = self.model.copy_rows(rows)
+        else:
+            r, c = self.cur
+            text = self.model.rows[r][c] if r < self.model.nrows and c < self.model.ncols else ""
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        if cut:
+            self.clear_selected()
+        return "break"
+
+    def paste(self):
+        self.commit_edit()
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            self.app._set_status("⚠ Clipboard đang trống", True)
+            return "break"
+        r, c = self.cur
+        try:
+            nr, nc = self.model.paste(r, c, text)
+        except ValueError as e:
+            messagebox.showwarning("Quá lớn", str(e), parent=self)
+            return "break"
+        if nr:
+            self.model.ensure_tail()
+            self.refresh()
+            self.notify(immediate=True)
+            self.app._set_status(f"✓ Đã dán {nr} dòng × {nc} cột vào worksheet")
+        return "break"
+
+    def clear_selected(self):
+        self.commit_edit()
+        rows = self.selected_rows()
+        if len(rows) > 1:
+            cells = [(r, c) for r in rows for c in range(self.model.ncols)]
+        else:
+            cells = [tuple(self.cur)]
+        if self.model.clear_cells(cells):
+            self.refresh()
+            self.notify(immediate=True)
+
+    def select_all(self):
+        self.tree.selection_set(self.tree.get_children())
+        return "break"
+
+    # ------------------------------------------------------------- dòng / cột
+    def _after_structure(self):
+        self.model.ensure_tail()
+        self.refresh()
+        self.notify(immediate=True)
+        self.tree.focus_set()          # để phím tắt dùng tiếp được sau khi bấm nút
+
+    def add_row(self):
+        self.commit_edit()
+        try:
+            at = self.model.insert_rows(self.cur[0] + 1)
+        except ValueError as e:
+            messagebox.showwarning("Quá lớn", str(e), parent=self)
+            return
+        self.cur[0] = at
+        self._after_structure()
+
+    def del_rows(self):
+        self.commit_edit()
+        rows = self.selected_rows() or [self.cur[0]]
+        if self.model.delete_rows(rows):
+            self.cur[0] = rows[0]
+            self._after_structure()
+
+    def _target_col(self):
+        return self.sel_col if self.sel_col is not None else self.cur[1]
+
+    def add_col(self):
+        self.commit_edit()
+        name = simpledialog.askstring("Thêm cột", "Tên cột mới (để trống = tự đặt):", parent=self)
+        if name is None:
+            return
+        at = self._target_col() + 1
+        try:
+            self.model.insert_col(at, name)
+        except ValueError as e:
+            messagebox.showwarning("Quá lớn", str(e), parent=self)
+            return
+        self.cur[1], self.sel_col = at, None
+        self._after_structure()
+
+    def del_col(self):
+        self.commit_edit()
+        j = self._target_col()
+        if self.model.ncols <= 1:
+            messagebox.showinfo("Không xoá được", "Worksheet phải còn ít nhất một cột.", parent=self)
+            return
+        if not messagebox.askyesno("Xoá cột", f"Xoá cột “{self.model.cols[j]}”?", parent=self):
+            return
+        if self.model.delete_col(j):
+            self.cur[1], self.sel_col = max(0, j - 1), None
+            self._after_structure()
+
+    def rename_col(self, j=None):
+        self.commit_edit()
+        j = self._target_col() if j is None else j
+        new = simpledialog.askstring("Đổi tên cột", "Tên cột:", initialvalue=self.model.cols[j], parent=self)
+        if new is None:
+            return
+        self.model.rename_col(j, new)
+        self._after_structure()
+
+    def sort(self, ascending):
+        self.commit_edit()
+        if self.model.sort_by(self._target_col(), ascending):
+            self._after_structure()
+
+    def clear_all(self):
+        self.commit_edit()
+        if messagebox.askyesno("Xoá dữ liệu", "Xoá toàn bộ dữ liệu trong worksheet? (có thể hoàn tác bằng Ctrl+Z)",
+                               parent=self):
+            self.model.clear_all()
+            self.cur = [0, 0]
+            self._after_structure()
+
+    def new_blank(self):
+        self.commit_edit()
+        if messagebox.askyesno("Bảng trống mới",
+                               "Tạo bảng trống mới? Dữ liệu hiện tại sẽ bị thay thế (có thể hoàn tác bằng Ctrl+Z).",
+                               parent=self):
+            self.model.snapshot()
+            self.model.reset(keep_history=True)
+            self.cur = [0, 0]
+            self._after_structure()
+
+    def paste_table(self):
+        self.commit_edit()
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            self.app._set_status("⚠ Clipboard đang trống", True)
+            return
+        header = messagebox.askyesno("Dán thành bảng mới",
+                                     "Dòng đầu tiên của dữ liệu đã dán là tên cột?", parent=self)
+        try:
+            done = self.model.load_text_table(text, header)
+        except ValueError as e:
+            messagebox.showwarning("Quá lớn", str(e), parent=self)
+            return
+        if done:
+            self.cur = [0, 0]
+            self._after_structure()
+
+    def undo(self):
+        self.commit_edit()
+        if self.model.undo():
+            self._after_structure()
+        return "break"
+
+    def redo(self):
+        self.commit_edit()
+        if self.model.redo():
+            self._after_structure()
+        return "break"
+
+    # ------------------------------------------------------------- lưu
+    def save_csv(self, delimiter):
+        self.commit_edit()
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if path:
+            self.model.save_csv(path, delimiter)
+            self.app._set_status(f"✓ Đã lưu worksheet: {os.path.basename(path)}")
+
+    def save_xlsx(self):
+        self.commit_edit()
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                            filetypes=[("Excel", "*.xlsx")])
+        if not path:
+            return
+        try:
+            self.model.to_dataframe()[0].to_excel(path, index=False)
+        except ImportError as e:
+            messagebox.showerror("Thiếu thư viện", f"Cần cài openpyxl để lưu Excel:\n{e}\n\npip install openpyxl",
+                                 parent=self)
+            return
+        self.app._set_status(f"✓ Đã lưu worksheet: {os.path.basename(path)}")
 
 
 class ScrollFrame(ttk.Frame):
@@ -486,7 +1457,7 @@ class OrderDialog(tk.Toplevel):
 class BoxplotApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Mini-Minitab – Biểu đồ thống kê")
+        self.title("Mini-Minitab – Boxplot")
         self.geometry("1400x820")
 
         self.df = None
@@ -512,14 +1483,13 @@ class BoxplotApp(tk.Tk):
         self._frame_set = set()
         self._unit_by_var = {}
         self._tab_frames = []
+        self.sheet = SheetModel()       # dữ liệu worksheet (tồn tại suốt phiên làm việc)
+        self.sheet_win = None
+        self._sheet_df_ref = None       # DataFrame mà nội dung worksheet đang khớp
+        self._sheet_info = {}
+        self.sheet_auto = tk.BooleanVar(value=True)
         self._fonts = available_fonts()
         self._shown_keys = None
-        self._auto_job = None
-        self._sheet_job = None
-        self._syncing_sheet = False
-        self._sheet_dirty = False
-        self._last_col_sig = None
-        self._data_source = "Worksheet"
         self.swatches = {}
         self._attr_swatch = {}
         self.group_cmbs = []
@@ -529,8 +1499,6 @@ class BoxplotApp(tk.Tk):
         self.bind_all("<Button-4>", self._on_wheel)
         self.bind_all("<Button-5>", self._on_wheel)
         self.bind("<Control-s>", lambda e: self._ui_save())
-        self.bind("<Control-Shift-C>", lambda e: self.copy_image())
-        self.bind("<Control-Shift-c>", lambda e: self.copy_image())
         self._startup_profile()
 
     # ------------------------------------------------------------ helpers
@@ -554,21 +1522,7 @@ class BoxplotApp(tk.Tk):
 
     def _auto(self, *_):
         if self.plotted and not self._loading:
-            if self._auto_job is not None:
-                self.after_cancel(self._auto_job)
-            self._auto_job = self.after(180, self._run_auto)
-
-    def _run_auto(self):
-        self._auto_job = None
-        if self.plotted and not self._loading:
             self.draw(silent=True)
-
-    @staticmethod
-    def _row_id(r):
-        try:
-            return int(r)
-        except (TypeError, ValueError):
-            return None
 
     @staticmethod
     def _num(var):
@@ -738,63 +1692,42 @@ class BoxplotApp(tk.Tk):
         self._build_look_tab(tabs[6])
         self._setup_visibility()
 
-        ttk.Button(left, text="📊 Vẽ biểu đồ", command=self.draw).pack(fill=tk.X, pady=(8, 3))
-        btn_row = ttk.Frame(left)
-        btn_row.pack(fill=tk.X)
-        ttk.Button(btn_row, text="💾 Lưu ảnh", command=self.save_image).pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
-        ttk.Button(btn_row, text="📋 Copy ảnh", command=self.copy_image).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0)
-        )
+        ttk.Button(left, text="📊 Vẽ Boxplot", command=self.draw).pack(fill=tk.X, pady=(8, 3))
+        ttk.Button(left, text="💾 Lưu ảnh", command=self.save_image).pack(fill=tk.X)
 
         right = ttk.Frame(self, padding=8)
         right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
-
-        self.right_nb = ttk.Notebook(right)
-        self.right_nb.pack(fill=tk.BOTH, expand=True)
-
-        tab_chart = ttk.Frame(self.right_nb, padding=4)
-        tab_sheet = ttk.Frame(self.right_nb, padding=4)
-        self.right_nb.add(tab_chart, text="📊 Biểu đồ & Thống kê")
-        self.right_nb.add(tab_sheet, text="📋 Worksheet (Dữ liệu)")
 
         try:
             self.fig = Figure(figsize=(7, 4.5), dpi=100, layout="tight")
         except TypeError:      # matplotlib cũ
             self.fig = Figure(figsize=(7, 4.5), dpi=100)
         self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasTkAgg(self.fig, master=tab_chart)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=right)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         self.canvas.mpl_connect("motion_notify_event", self._on_hover)
-        self.toolbar = NavigationToolbar2Tk(self.canvas, tab_chart)
+        self.toolbar = NavigationToolbar2Tk(self.canvas, right)
         self.toolbar.update()
 
         cols = ("Nhóm", "N", "Mean", "StDev", "Min", "Q1", "Median", "Q3", "Max")
-        self.tree = ttk.Treeview(tab_chart, columns=cols, show="headings", height=7)
+        self.tree = ttk.Treeview(right, columns=cols, show="headings", height=7)
         for c in cols:
             self.tree.heading(c, text=c)
             self.tree.column(c, width=90 if c != "Nhóm" else 180, anchor="center")
         self.tree.pack(fill=tk.X, pady=(6, 0))
-
-        self._build_worksheet_tab(tab_sheet)
-        self.right_nb.bind("<<NotebookTabChanged>>", self._on_right_tab_changed)
-
         self.status = tk.StringVar(value="")
         self.lbl_status = ttk.Label(right, textvariable=self.status, foreground="gray")
         self.lbl_status.pack(anchor="w", pady=(4, 0))
 
     # ---- Tab 1: Dữ liệu
     def _build_data_tab(self, t):
-        row_btn = ttk.Frame(t)
-        row_btn.pack(fill=tk.X)
-        ttk.Button(row_btn, text="📂 Mở file (CSV / Excel)", command=self.open_file).pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
-        ttk.Button(row_btn, text="📋 Worksheet", width=12,
-                   command=lambda: self.right_nb.select(1)).pack(side=tk.LEFT, padx=(4, 0))
-        self.lbl_file = ttk.Label(t, text="Worksheet trống (nhập trực tiếp hoặc mở file)",
-                                  wraplength=290, foreground="gray")
+        bar = ttk.Frame(t)
+        bar.pack(fill=tk.X)
+        ttk.Button(bar, text="📂 Mở file", command=self.open_file).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        ttk.Button(bar, text="📝 Worksheet (nhập / sửa dữ liệu)", command=self.open_worksheet).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
+        self.lbl_file = ttk.Label(t, text="Chưa có dữ liệu – mở file hoặc nhập vào Worksheet",
+                                  wraplength=370, foreground="gray")
         self.lbl_file.pack(fill=tk.X, pady=(4, 10))
 
         ttk.Label(t, text="Loại biểu đồ:").pack(anchor="w")
@@ -813,15 +1746,6 @@ class BoxplotApp(tk.Tk):
                                      command=self._open_y_order)
         self.btn_yorder.pack(fill=tk.X, pady=(4, 0))
         self._reg(self.btn_yorder, ALL_CH - {"pareto", "pie", "control"})
-
-        self.merge_y_group = self._var(tk.BooleanVar, False)
-        chk_merge_y = ttk.Checkbutton(
-            t,
-            text="Gộp nhiều biến Y thành nhóm X2 (vẽ chung 1 hình)",
-            variable=self.merge_y_group,
-        )
-        chk_merge_y.pack(anchor="w", pady=(4, 0))
-        self._reg(chk_merge_y, GROUP_CHARTS)
 
         self.x_block = self._block(t, pady=(8, 0))
         ttk.Label(self.x_block, text="Biến X – Ctrl/Shift để chọn nhiều:").pack(anchor="w")
@@ -906,6 +1830,7 @@ class BoxplotApp(tk.Tk):
         f.pack(fill=tk.X, pady=6)
         self.var_mean = self._var(tk.BooleanVar, True)
         r = ttk.Frame(f)
+        r._is_row = True          # để ẩn/hiện cả hàng (ô tick + hình đánh dấu trung bình)
         r.pack(fill=tk.X)
         ttk.Checkbutton(r, text="Hiện trung bình", variable=self.var_mean).pack(side=tk.LEFT)
         self.mean_shape = self._var(tk.StringVar, "Kim cương (◆)")
@@ -913,10 +1838,12 @@ class BoxplotApp(tk.Tk):
                      state="readonly", width=16).pack(side=tk.LEFT, padx=6)
         self.var_points = self._var(tk.BooleanVar, False)
         self.var_notch = self._var(tk.BooleanVar, False)
+        self.hide_caps = self._var(tk.BooleanVar, False)
         self.var_horizontal = self._var(tk.BooleanVar, False)
         for text, var in [
             ("Hiện các điểm dữ liệu", self.var_points),
             ("Notch (khoảng tin cậy median)", self.var_notch),
+            ("Ẩn nắp râu (whisker cap)", self.hide_caps),
             ("Vẽ nằm ngang", self.var_horizontal),
         ]:
             ttk.Checkbutton(f, text=text, variable=var).pack(anchor="w")
@@ -1821,331 +2748,16 @@ class BoxplotApp(tk.Tk):
                           foreground="gray").pack(anchor="w")
         self._update_swatches()
 
-    # --------------------------------------------------------- Worksheet
-    def _build_worksheet_tab(self, parent):
-        bar = ttk.Frame(parent)
-        bar.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(bar, text="🆕 Bảng mới", command=self._new_worksheet).pack(side=tk.LEFT)
-        ttk.Button(bar, text="+ 10 dòng", command=lambda: self._sheet_add_rows(10)).pack(
-            side=tk.LEFT, padx=(4, 0)
-        )
-        ttk.Button(bar, text="+ 1 cột", command=lambda: self._sheet_add_cols(1)).pack(
-            side=tk.LEFT, padx=(4, 0)
-        )
-        ttk.Button(bar, text="💾 Xuất CSV/Excel", command=self._export_worksheet).pack(
-            side=tk.LEFT, padx=(4, 0)
-        )
-        ttk.Button(bar, text="📊 Áp dụng & Vẽ", command=self._apply_and_draw_sheet).pack(
-            side=tk.RIGHT
-        )
-
-        self.sheet = Sheet(
-            parent,
-            data=[[""] * 8 for _ in range(30)],
-            headers=[self._col_letter(i) for i in range(8)],
-            show_row_index=True,
-            row_index_width=50,
-            default_column_width=105,
-        )
-        self.sheet.enable_bindings("all")
-        self.sheet.highlight_rows(0, bg="#e8eef5", fg="#1a237e", redraw=False)
-        self.sheet.extra_bindings("all_modified_events", self._on_sheet_modified)
-        self.sheet.pack(fill=tk.BOTH, expand=True)
-
-        self.lbl_sheet_info = ttk.Label(
-            parent,
-            text="Mẹo: Dòng 1 là tên cột (bỏ trống = dùng tên A, B, C...) • Nhập dữ liệu từ dòng 2 • Ctrl+C/V từ Excel",
-            foreground="gray",
-        )
-        self.lbl_sheet_info.pack(anchor="w", pady=(4, 0))
-
-    @staticmethod
-    def _col_letter(idx):
-        s = ""
-        n = idx + 1
-        while n > 0:
-            n, rem = divmod(n - 1, 26)
-            s = chr(65 + rem) + s
-        return s
-
-    def _new_worksheet(self):
-        if self.df is not None and len(self.df) > 0:
-            if not messagebox.askyesno("Bảng mới", "Xoá dữ liệu hiện tại trên worksheet và tạo bảng mới?"):
-                return
-        self._syncing_sheet = True
-        try:
-            self.sheet.headers([self._col_letter(i) for i in range(8)])
-            self.sheet.set_sheet_data([[""] * 8 for _ in range(30)])
-            self.sheet.highlight_rows(0, bg="#e8eef5", fg="#1a237e")
-        finally:
-            self._syncing_sheet = False
-        self.df = None
-        self.plotted = False
-        self._data_source = "Worksheet"
-        self.lbl_file.config(text="Worksheet trống (nhập trực tiếp hoặc mở file)", foreground="gray")
-        if hasattr(self, "lbl_sheet_info"):
-            self.lbl_sheet_info.config(
-                text="Mẹo: Dòng 1 là tên cột (bỏ trống = dùng tên A, B, C...) • Nhập dữ liệu từ dòng 2 • Ctrl+C/V từ Excel",
-                foreground="gray",
-            )
-        self._refresh_data_widgets(preserve_selection=False)
-
-    def _sheet_add_rows(self, count=10):
-        self._syncing_sheet = True
-        try:
-            self.sheet.insert_rows(rows=count, redraw=True)
-        finally:
-            self._syncing_sheet = False
-
-    def _sheet_add_cols(self, count=1):
-        self._syncing_sheet = True
-        try:
-            self.sheet.insert_columns(columns=count, redraw=True)
-            total = self.sheet.total_columns()
-            self.sheet.headers([self._col_letter(i) for i in range(total)])
-            self.sheet.highlight_rows(0, bg="#e8eef5", fg="#1a237e")
-        finally:
-            self._syncing_sheet = False
-        self._on_sheet_modified()
-
-    def _export_worksheet(self):
-        self._sync_sheet_to_df(redraw=False)
-        if self.df is None or len(self.df.columns) == 0:
-            messagebox.showinfo("Trống", "Chưa có dữ liệu trên worksheet để xuất.")
-            return
-        path = filedialog.asksaveasfilename(
-            defaultextension=".csv",
-            filetypes=[("CSV", "*.csv"), ("Excel", "*.xlsx")],
-        )
-        if not path:
-            return
-        try:
-            if path.lower().endswith(".xlsx"):
-                self.df.to_excel(path, index=False)
-            else:
-                self.df.to_csv(path, index=False, encoding="utf-8-sig")
-            self._set_status(f"✓ Đã xuất dữ liệu: {os.path.basename(path)}")
-        except Exception as e:
-            messagebox.showerror("Lỗi", f"Không xuất được file:\n{e}")
-
-    def _commit_sheet_editor(self):
-        try:
-            for comp in (self.sheet.MT, self.sheet.CH, self.sheet.RI):
-                if getattr(comp.text_editor, "open", False):
-                    tktxt = getattr(comp.text_editor, "tktext", None)
-                    if tktxt is not None:
-                        tktxt.focus_set()
-            self.sheet.close_text_editor(set_data=True)
-        except Exception:
-            pass
-
-    def _apply_and_draw_sheet(self):
-        self._sync_sheet_to_df(redraw=False)
-        if self.lst_y.size() > 0 and not self.lst_y.curselection():
-            self.lst_y.selection_set(0)
-        self.right_nb.select(0)
-        self.draw()
-
-    def _on_right_tab_changed(self, *_):
-        if self.right_nb.index(self.right_nb.select()) == 0:
-            if self._sheet_job is not None or self._sheet_dirty:
-                self._sync_sheet_to_df(redraw=False)
-                if self.plotted:
-                    self._auto()
-
-    def _df_to_sheet(self, df):
-        self._syncing_sheet = True
-        try:
-            hdrs = [str(c) for c in df.columns]
-            rows = [hdrs] + [
-                ["" if pd.isna(v) else v for v in row]
-                for row in df.itertuples(index=False, name=None)
-            ]
-            self.sheet.headers([self._col_letter(i) for i in range(len(hdrs))])
-            self.sheet.set_sheet_data(rows)
-            self.sheet.highlight_rows(0, bg="#e8eef5", fg="#1a237e")
-            self._sheet_dirty = False
-        finally:
-            self._syncing_sheet = False
-
-    def _on_sheet_modified(self, *_):
-        if self._syncing_sheet:
-            return
-        self._sheet_dirty = True
-        if self._sheet_job is not None:
-            self.after_cancel(self._sheet_job)
-        self._sheet_job = self.after(350, self._sync_sheet_to_df)
-
-    def _sync_sheet_to_df(self, redraw=True):
-        if self._sheet_job is not None:
-            self.after_cancel(self._sheet_job)
-            self._sheet_job = None
-        if self._syncing_sheet:
-            return
-        self._sheet_dirty = False
-        self._commit_sheet_editor()
-        raw_rows = self.sheet.get_sheet_data()
-        n_cols = max((len(r) for r in raw_rows), default=self.sheet.total_columns())
-        if n_cols == 0 or not raw_rows:
-            self.df = None
-            self._refresh_data_widgets(preserve_selection=True)
-            return
-
-        # Giữ tiêu đề cột chữ A, B, C... trên thanh tiêu đề của sheet
-        expected_letters = [self._col_letter(i) for i in range(n_cols)]
-        if list(self.sheet.headers()) != expected_letters:
-            self._syncing_sheet = True
-            try:
-                self.sheet.headers(expected_letters)
-                self.sheet.highlight_rows(0, bg="#e8eef5", fg="#1a237e")
-            finally:
-                self._syncing_sheet = False
-
-        # Dòng 1 (index 0) luôn là tên cột; bỏ trống -> dùng tên cột chữ (A, B, C...)
-        row0 = list(raw_rows[0]) + [""] * max(0, n_cols - len(raw_rows[0]))
-        cols, seen = [], {}
-        for i in range(n_cols):
-            raw_name = str(row0[i]).replace("\xa0", " ").strip()
-            name = raw_name if raw_name else self._col_letter(i)
-            if name in seen:
-                seen[name] += 1
-                name = f"{name}_{seen[name]}"
-            else:
-                seen[name] = 1
-            cols.append(name)
-
-        # Từ dòng 2 (index 1+) trở đi là dữ liệu; bỏ các dòng hoàn toàn trống
-        clean_rows = []
-        for r in raw_rows[1:]:
-            padded = list(r[:n_cols]) + [""] * max(0, n_cols - len(r))
-            normed = [str(v).replace("\xa0", " ").strip() if not isinstance(v, (int, float)) else v for v in padded]
-            if any(str(v).strip() != "" for v in normed):
-                clean_rows.append([np.nan if str(v).strip() == "" else v for v in normed])
-
-        if not clean_rows:
-            self.df = None
-            self._data_source = "Worksheet"
-            self.lbl_file.config(text="Worksheet chưa có dữ liệu (nhập từ dòng 2)", foreground="gray")
-            if hasattr(self, "lbl_sheet_info"):
-                has_hdr = any(str(v).strip() != "" for v in row0)
-                msg = (
-                    "Đã nhận tên cột ở dòng 1 — hãy nhập dữ liệu từ dòng 2 trở đi."
-                    if has_hdr
-                    else "Worksheet trống – dòng 1 là tên cột, nhập dữ liệu từ dòng 2"
-                )
-                self.lbl_sheet_info.config(text=msg, foreground="gray")
-            self._refresh_data_widgets(preserve_selection=True)
-            return
-
-        df = pd.DataFrame(clean_rows, columns=cols)
-        # Bỏ các cột hoàn toàn trống để không làm rối danh sách biến
-        non_empty_cols = [c for c in df.columns if df[c].notna().any()]
-        df = df[non_empty_cols] if non_empty_cols else df.iloc[:, 0:0]
-
-        for c in df.columns:
-            non_na = df[c].dropna()
-            if len(non_na) > 0:
-                num = pd.to_numeric(non_na, errors="coerce")
-                if num.notna().all():
-                    df[c] = pd.to_numeric(df[c], errors="coerce")
-                else:
-                    # Hỗ trợ nhập số thập phân dùng dấu phẩy (vd: 12,5)
-                    comma_try = non_na.astype(str).str.strip().str.replace(",", ".", regex=False)
-                    num_c = pd.to_numeric(comma_try, errors="coerce")
-                    if num_c.notna().all():
-                        s_norm = df[c].astype(str).str.strip().str.replace(",", ".", regex=False)
-                        df[c] = pd.to_numeric(s_norm.where(df[c].notna(), np.nan), errors="coerce")
-
-        self.df = df
-        self._data_source = "Worksheet"
-        self.lbl_file.config(
-            text=f"Worksheet  ({len(self.df)} dòng × {len(self.df.columns)} cột)",
-            foreground="black",
-        )
-        num_names = list(self.df.select_dtypes(include="number").columns)
-        if hasattr(self, "lbl_sheet_info"):
-            if num_names:
-                y_txt = ", ".join(num_names)
-                self.lbl_sheet_info.config(
-                    text=f"✓ Đã nhận {len(self.df)} dòng × {len(self.df.columns)} cột  |  Cột số (Y): {y_txt}",
-                    foreground="#1b5e20",
-                )
-            else:
-                bad_sample = None
-                for c in self.df.columns:
-                    s = self.df[c].dropna()
-                    if len(s) > 0:
-                        bad = s[pd.to_numeric(s.astype(str).str.replace(",", ".", regex=False), errors="coerce").isna()]
-                        if len(bad) > 0:
-                            bad_sample = f"{c} có ô chữ '{bad.iloc[0]}'"
-                            break
-                hint = f" ({bad_sample})" if bad_sample else ""
-                self.lbl_sheet_info.config(
-                    text=f"⚠ Đã nhận {len(self.df)} dòng nhưng chưa có cột số{hint}. Nếu dòng 1 là tên cột, bấm '⬆ Dòng 1 làm tiêu đề'.",
-                    foreground="#b71c1c",
-                )
-        self._refresh_data_widgets(preserve_selection=True)
-        if redraw and self.plotted and self.right_nb.index(self.right_nb.select()) == 0:
-            self._auto()
-
-    def _refresh_data_widgets(self, preserve_selection=True):
-        all_cols = list(self.df.columns) if self.df is not None else []
-        num_cols = list(self.df.select_dtypes(include="number").columns) if self.df is not None else []
-        sig = (tuple(all_cols), tuple(num_cols))
-        if preserve_selection and sig == self._last_col_sig:
-            return
-        self._last_col_sig = sig
-
-        sel_ys = self._selected_ys() if preserve_selection else []
-        sel_xs = [self.lst_x.get(i) for i in self.lst_x.curselection()] if preserve_selection else []
-        sel_groups = [c.get() for c in self.group_cmbs] if preserve_selection else []
-        sel_color = self.colorvar.get() if preserve_selection else NONE
-        sel_size = self.sizevar.get() if preserve_selection else NONE
-        sel_panel = self.panelvar.get() if preserve_selection else NONE
-
-        self.lst_y.delete(0, tk.END)
-        num_cols = list(self.df.select_dtypes(include="number").columns) if self.df is not None else []
-        for c in num_cols:
-            self.lst_y.insert(tk.END, c)
-        if preserve_selection:
-            for i, c in enumerate(num_cols):
-                if c in sel_ys:
-                    self.lst_y.selection_set(i)
-
-        self._refresh_col_cmbs()
-        all_cols = list(self.df.columns) if self.df is not None else []
-        if preserve_selection:
-            for i, c in enumerate(all_cols):
-                if c in sel_xs:
-                    self.lst_x.selection_set(i)
-            for i, cmb in enumerate(self.group_cmbs):
-                val = sel_groups[i] if i < len(sel_groups) else NONE
-                cmb.set(val if val in all_cols else NONE)
-            for var, val in ((self.colorvar, sel_color), (self.sizevar, sel_size), (self.panelvar, sel_panel)):
-                var.set(val if val in all_cols else NONE)
-        else:
-            for c in self.group_cmbs:
-                c.set(NONE)
-            self.lst_x.selection_clear(0, tk.END)
-            for v in (self.colorvar, self.sizevar, self.panelvar):
-                v.set(NONE)
-            self._rebuild_groups()
-
     # ------------------------------------------------------------- Dữ liệu
-    def open_file(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Dữ liệu", "*.csv *.xlsx *.xls"), ("Tất cả", "*.*")]
-        )
+    def open_file(self, path=None):
+        if path is None:
+            path = filedialog.askopenfilename(
+                filetypes=[("Dữ liệu", "*.csv *.xlsx *.xls"), ("Tất cả", "*.*")]
+            )
         if not path:
             return
         try:
-            if path.lower().endswith(".csv"):
-                try:
-                    self.df = pd.read_csv(path)
-                except UnicodeDecodeError:
-                    self.df = pd.read_csv(path, encoding="latin-1")
-            else:
-                self.df = pd.read_excel(path)
+            df = read_table_file(path)
         except ImportError as e:
             messagebox.showerror("Thiếu thư viện",
                                  f"Cần cài thêm thư viện để đọc file này:\n{e}\n\nVí dụ: pip install openpyxl")
@@ -2153,22 +2765,49 @@ class BoxplotApp(tk.Tk):
         except Exception as e:
             messagebox.showerror("Lỗi", f"Không đọc được file:\n{e}")
             return
+        self._adopt_df(df, f"{os.path.basename(path)}  ({len(df)} dòng)", reset=True)
+        self._sheet_df_ref = None
+        self._reload_sheet_from_df()
 
-        self._data_source = os.path.basename(path)
-        self.lbl_file.config(
-            text=f"{self._data_source}  ({len(self.df)} dòng)", foreground="black"
-        )
-        self._df_to_sheet(self.df)
+    @staticmethod
+    def _schema(df):
+        """Cấu trúc cột (tên + loại: số / ngày / chữ) – để biết khi nào phải làm mới danh sách biến."""
+        if df is None:
+            return None
 
-        pending = self._pending_sel
+        def kind(col):
+            if pd.api.types.is_bool_dtype(col):
+                return "t"
+            if pd.api.types.is_numeric_dtype(col):
+                return "n"
+            return "d" if pd.api.types.is_datetime64_any_dtype(col) else "t"
+
+        return tuple((str(c), kind(df[c])) for c in df.columns)
+
+    def _adopt_df(self, df, label, reset=True):
+        """Dùng df làm dữ liệu vẽ. reset=True: dữ liệu mới hoàn toàn; False: giữ lại biến đã chọn nếu cột còn."""
+        sel = None if reset else self.profile_to_dict()["selection"]
+        was_plotted = self.plotted
+        pending = self._pending_sel if reset else None
+        self.df = df
+        self.lbl_file.config(text=label, foreground="black")
+        self.lst_y.delete(0, tk.END)
+        for col in df.select_dtypes(include="number").columns:
+            self.lst_y.insert(tk.END, col)
         self.plotted = False
-        if pending is None:
+        if reset and pending is None:
             self.group_orders.clear()
             self.group_hidden.clear()
             self.y_order = []
             self.overrides.clear()
         self._shown_keys = None
-        self._refresh_data_widgets(preserve_selection=False)
+        for cmb in self.group_cmbs:
+            cmb.set(NONE)
+        self._refresh_col_cmbs()
+        self.lst_x.selection_clear(0, tk.END)
+        for v in (self.colorvar, self.sizevar, self.panelvar):
+            v.set(NONE)
+        self._rebuild_groups()
         if pending is not None:       # profile đã nạp trước khi có dữ liệu
             self._pending_sel = None
             missing = self._apply_selection(pending)
@@ -2176,15 +2815,72 @@ class BoxplotApp(tk.Tk):
                 self.draw(silent=True)
             if missing:
                 self._set_status("⚠ Không thấy cột: " + ", ".join(missing), True)
+        elif sel is not None:
+            missing = self._apply_selection(sel)
+            if was_plotted and self._selected_ys():
+                self.draw(silent=True)
+            if missing:
+                self._set_status("⚠ Không còn cột: " + ", ".join(missing), True)
+
+    # ------------------------------------------------------------- Worksheet
+    def _sheet_alive(self):
+        try:
+            return self.sheet_win is not None and bool(self.sheet_win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def open_worksheet(self):
+        if self._sheet_alive():
+            self.sheet_win.lift()
+            self.sheet_win.focus_force()
+            return
+        if self.df is not None and self.df is not self._sheet_df_ref:
+            try:
+                self.sheet.load_df(self.df)
+            except ValueError as e:
+                messagebox.showinfo("Dữ liệu quá lớn để sửa trực tiếp", str(e))
+                return
+            self._sheet_df_ref = self.df
+        self.sheet_win = WorksheetWindow(self)
+
+    def _reload_sheet_from_df(self):
+        """File mới được mở: nếu cửa sổ worksheet đang mở thì nạp lại nội dung."""
+        if not self._sheet_alive():
+            return
+        try:
+            self.sheet.load_df(self.df)
+        except ValueError as e:
+            messagebox.showinfo("Dữ liệu quá lớn để sửa trực tiếp", str(e))
+            self.sheet_win.destroy()
+            self.sheet_win = None
+            return
+        self._sheet_df_ref = self.df
+        self.sheet_win.cur = [0, 0]
+        self._sheet_info = self.sheet.to_dataframe()[1]
+        self.sheet_win.refresh()
+
+    def _sheet_changed(self):
+        """Worksheet vừa được sửa: chuyển thành DataFrame và cập nhật biểu đồ."""
+        df, info = self.sheet.to_dataframe()
+        self._sheet_info = info
+        self._apply_sheet_df(df)
+        return info
+
+    def _apply_sheet_df(self, df):
+        label = f"📝 Worksheet – {len(df)} dòng × {len(df.columns)} cột"
+        same = self.df is not None and self._schema(self.df) == self._schema(df)
+        self._sheet_df_ref = df
+        if same:                      # chỉ đổi giá trị: giữ nguyên mọi lựa chọn, vẽ lại nếu đang có biểu đồ
+            self.df = df
+            self.lbl_file.config(text=label, foreground="black")
+            self._auto()
+        else:
+            self._adopt_df(df, label, reset=self.df is None)
 
     # ------------------------------------------------------------------ Vẽ
     def draw(self, *_args, silent=False):
         if not isinstance(silent, bool):   # được gọi từ sự kiện tk
             silent = True
-        if self._sheet_job is not None or self._sheet_dirty:
-            self._sync_sheet_to_df(redraw=False)
-            if self.lst_y.size() > 0 and not self.lst_y.curselection():
-                self.lst_y.selection_set(0)
         try:
             self._draw(silent)
         except Exception as e:
@@ -2234,7 +2930,7 @@ class BoxplotApp(tk.Tk):
 
     def _refresh_col_cmbs(self):
         vals = self._group_values()
-        for cmb in (*self._col_cmbs, *self.group_cmbs):
+        for cmb in self._col_cmbs:
             cmb.config(values=vals)
         self.lst_x.delete(0, tk.END)
         for col in (self.df.columns if self.df is not None else []):
@@ -2403,26 +3099,9 @@ class BoxplotApp(tk.Tk):
             hid = self.group_hidden.get(g)
             if hid:
                 df = df[~df[g].map(str).isin(hid)]
-        y_var_col, y_var_ranks = None, {}
-        if self.merge_y_group.get() and gs and len(ycols) > 1 and ch in GROUP_CHARTS:
-            var_col = "Biến Y"
-            while var_col in df.columns:
-                var_col = f"_{var_col}"
-            val_col = "Giá trị"
-            while val_col in df.columns or val_col == var_col:
-                val_col = f"_{val_col}"
-            keep_cols = list(dict.fromkeys(gs + ([opts["panelvar"]] if opts["panelvar"] else [])))
-            y_var_ranks = {str(y): i for i, y in enumerate(ycols)}
-            df = df[keep_cols + ycols].melt(
-                id_vars=keep_cols, value_vars=ycols, var_name=var_col, value_name=val_col
-            )
-            gs = gs + [var_col]
-            ycols = [val_col]
-            y_var_col = var_col
         multi_y = bool(gs) and len(ycols) > 1 and ch not in ("pareto", "pie", "heatmap", "matrix")
         return dict(chart=ch, ycols=ycols, gs=gs, df=df, xcol=xs[0] if xs else None,
-                    xcols=xs, pairs=pairs, multi_y=multi_y,
-                    y_var_col=y_var_col, y_var_ranks=y_var_ranks, **opts)
+                    xcols=xs, pairs=pairs, multi_y=multi_y, **opts)
 
     def _panels(self, c):
         df, mode, ch = c["df"], self.panel_mode.get(), c["chart"]
@@ -2475,10 +3154,7 @@ class BoxplotApp(tk.Tk):
 
     def _group_setup(self, c):
         gs, df = c["gs"], c["df"]
-        rank = {
-            g: (c["y_var_ranks"] if g == c.get("y_var_col") else self._ranks(g, self.df[g].dropna().unique()))
-            for g in gs
-        }
+        rank = {g: self._ranks(g, self.df[g].dropna().unique()) for g in gs}
         label_mode = len(gs) >= 2 and self.last_mode.get() == MODE_LABEL
         if not gs:
             x_cols, c_col = [], None
@@ -2502,10 +3178,7 @@ class BoxplotApp(tk.Tk):
         gs, df = c["gs"], c["df"]
         if not gs:
             return [(y, None) for y in c["ycols"]]
-        rank = {
-            g: (c["y_var_ranks"] if g == c.get("y_var_col") else self._ranks(g, self.df[g].dropna().unique()))
-            for g in gs
-        }
+        rank = {g: self._ranks(g, self.df[g].dropna().unique()) for g in gs}
         combos = sorted(df[gs].dropna().drop_duplicates().itertuples(index=False, name=None),
                         key=lambda k: tuple(rank[g][str(v)] for g, v in zip(gs, k)))
         return [(" / ".join(map(str, k)), k) for k in combos]
@@ -2586,16 +3259,12 @@ class BoxplotApp(tk.Tk):
                 mask &= (sub[col] == v).to_numpy()
             return mask
 
-        def finite_pair(ser):
-            arr = pd.to_numeric(ser, errors="coerce").to_numpy(float)
-            ok = np.isfinite(arr)
-            return arr[ok], ser.index.to_numpy()[ok]
-
         if not gs:
             for i, y in enumerate(ycols, start=1):
-                vals, rows = finite_pair(df[y].dropna())
+                ser = df[y].dropna()
+                vals = ser.to_numpy()
                 if len(vals):
-                    boxes.append(dict(vals=vals, rows=rows, label=y, pos=i, ckey=y))
+                    boxes.append(dict(vals=vals, rows=ser.index.to_numpy(), label=y, pos=i, ckey=y))
                     ticks.append((i, y))
             return boxes, ticks, multi_n, x_label, y_label
         y = ycols[0]
@@ -2612,9 +3281,10 @@ class BoxplotApp(tk.Tk):
                 if prev is not None:
                     lvl = next(i for i in range(n) if key[i] != prev[i])
                     pos += 1 + (0 if lvl == n - 1 else 0.6 / (lvl + 1))
-                vals, rows = finite_pair(sub.loc[pick(sub, gs, key), y])
+                ser = sub.loc[pick(sub, gs, key), y]
+                vals = ser.to_numpy()
                 if len(vals):
-                    boxes.append(dict(vals=vals, rows=rows,
+                    boxes.append(dict(vals=vals, rows=ser.index.to_numpy(),
                                       label=" / ".join(map(str, key)), pos=pos,
                                       ckey=ALL_BOXES, key=key))
                 prev = key
@@ -2632,9 +3302,10 @@ class BoxplotApp(tk.Tk):
             for j, cl in enumerate(c_levels):
                 cols = x_cols + ([c_col] if c_col else [])
                 vk = list(xk) + ([cl] if c_col else [])
-                vals, rows = finite_pair(sub.loc[pick(sub, cols, vk), y])
+                ser = sub.loc[pick(sub, cols, vk), y]
+                vals = ser.to_numpy()
                 if len(vals):
-                    boxes.append(dict(vals=vals, rows=rows,
+                    boxes.append(dict(vals=vals, rows=ser.index.to_numpy(),
                                       label=" / ".join(map(str, vk)), pos=base + j + 1,
                                       ckey=str(cl) if c_col else ALL_BOXES))
             ticks.append((base + (k + 1) / 2, "\n".join(map(str, xk))))
@@ -2681,6 +3352,7 @@ class BoxplotApp(tk.Tk):
             bp = ax.boxplot(
                 [b["vals"] for b in boxes], positions=positions, widths=width,
                 notch=self.var_notch.get(), showmeans=self.var_mean.get(),
+                showcaps=not self.hide_caps.get(),
                 patch_artist=True, manage_ticks=False, **orient,
                 boxprops=dict(edgecolor=ec, linewidth=lw),
                 whiskerprops=dict(color=ec, linewidth=lw),
@@ -2750,8 +3422,6 @@ class BoxplotApp(tk.Tk):
             stat = self.bar_stat.get()
             fn, mode = BAR_STATS[stat], self.err_mode.get()
             heights = [float(fn(b["vals"])) for b in boxes]
-            for b, h_ in zip(boxes, heights):
-                b["bar_h"] = h_
             errs = [err_value(b["vals"], mode) if stat == "Trung bình" else 0.0 for b in boxes]
             colors = [self._color_for(b["ckey"]) for b in boxes]
             ekw = dict(ecolor=ec, capsize=4, elinewidth=lw)
@@ -2825,7 +3495,7 @@ class BoxplotApp(tk.Tk):
         if any_labels:
             self._span = float(allv.max() - allv.min()) or 1.0
             for b in boxes:
-                self._annotate(ax, b["pos"], b["vals"], width / 2, vert)
+                self._annotate(b["pos"], b["vals"], width / 2, vert)
 
         # --- Trục nhóm
         pad = 1.5 if any_labels else 0.9
@@ -2848,25 +3518,21 @@ class BoxplotApp(tk.Tk):
                 xs_, ys_ = b.get("xy") or (np.full(len(b["vals"]), b["pos"], float), b["vals"])
                 px, py = sc(xs_, ys_)
                 for r, x, y in zip(b["rows"], px, py):
-                    rid = self._row_id(r)
-                    if rid is not None:
-                        rowpts[rid] = (x, y)
+                    rowpts[int(r)] = (x, y)
         if self.auto_outliers.get() and ch in ("box", "strip", "violin"):
             for b in boxes:
                 v, rows = b["vals"], b["rows"]
                 stt = boxplot_stats(v)[0]
                 m = (v < stt["whislo"]) | (v > stt["whishi"])
                 for val, r in zip(v[m], rows[m]):
-                    rid = self._row_id(r)
                     x, y = sc(b["pos"], float(val))
-                    lbl = f"#{rid + 2}" if rid is not None else f"#{r}"
-                    special.append((rid, x, y, f"{lbl}\n{val:.4g}"))
+                    special.append((int(r), x, y, f"#{int(r) + 2}\n{val:.4g}"))
         if self.auto_extremes.get():
             for b in boxes:
                 v, rows = b["vals"], b["rows"]
                 for name, i in (("Max", int(np.argmax(v))), ("Min", int(np.argmin(v)))):
                     x, y = sc(b["pos"], float(v[i]))
-                    extremes.append((self._row_id(rows[i]), x, y, f"{name} {v[i]:.4g}"))
+                    extremes.append((int(rows[i]), x, y, f"{name} {v[i]:.4g}"))
 
         # --- Tooltip khi di chuột
         tip = ax.annotate(
@@ -2876,15 +3542,8 @@ class BoxplotApp(tk.Tk):
         tip.set_visible(False)
         tip.set_in_layout(False)
         self._tips[ax] = tip
-        hover_items = []
-        for b in boxes:
-            v = b["vals"]
-            if "bar_h" in b:
-                lo_h, hi_h = min(0.0, b["bar_h"]), max(0.0, b["bar_h"])
-            else:
-                lo_h, hi_h = float(v.min()), float(v.max())
-            hover_items.append(dict(pos=b["pos"], label=b["label"], vals=v, lo=lo_h, hi=hi_h))
-        self._hover[ax] = dict(vert=vert, half=width / 2, items=hover_items)
+        self._hover[ax] = dict(vert=vert, half=width / 2,
+                               items=[dict(pos=b["pos"], label=b["label"], vals=b["vals"]) for b in boxes])
 
         return dict(vert_val=vert, val_label=y_label, oth_label=x_label, allv=allv, rot=True,
                     group=dict(boxes=boxes, multi_n=multi_n), rowpts=rowpts, special=special,
@@ -2898,10 +3557,8 @@ class BoxplotApp(tk.Tk):
         series = []
         for s in self._series_in_panel(c, panel, keys):
             ser = pd.to_numeric(s["df"][s["y"]], errors="coerce").dropna()
-            vals = ser.to_numpy(float)
-            ok = np.isfinite(vals)
-            if ok.any():
-                series.append(dict(label=s["label"], vals=vals[ok], rows=ser.index.to_numpy()[ok]))
+            if len(ser):
+                series.append(dict(label=s["label"], vals=ser.to_numpy(float), rows=ser.index.to_numpy()))
         if not series:
             return dict(empty=True)
         allv = np.concatenate([s["vals"] for s in series])
@@ -2972,14 +3629,11 @@ class BoxplotApp(tk.Tk):
                     sdr = float(resid.std())
                     if sdr > 0:       # điểm lệch quá 3 độ lệch chuẩn so với đường chuẩn
                         for i in np.where(np.abs(resid) > 3 * sdr)[0][:5]:
-                            rid = self._row_id(rows[order][i])
-                            lbl = f"#{rid + 2}" if rid is not None else f"#{rows[order][i]}"
-                            info["special"].append((rid, float(z[i]), float(ys[i]), f"{lbl}\n{ys[i]:.4g}"))
+                            rr_ = int(rows[order][i])
+                            info["special"].append((rr_, float(z[i]), float(ys[i]), f"#{rr_ + 2}\n{ys[i]:.4g}"))
                 if self.annotations:
                     for rr, x, y in zip(rows[order], z, ys):
-                        rid = self._row_id(rr)
-                        if rid is not None:
-                            info["rowpts"][rid] = (float(x), float(y))
+                        info["rowpts"][int(rr)] = (float(x), float(y))
             info["oth_label"] = "Phân vị lý thuyết (z)"
         return info
 
@@ -2999,12 +3653,10 @@ class BoxplotApp(tk.Tk):
         zr = sr = None
         if cv:
             z = pd.to_numeric(full[cv], errors="coerce")
-            z = z[np.isfinite(z)]
-            zr = (float(z.min()), float(z.max())) if len(z) else None
+            zr = (float(z.min()), float(z.max())) if z.notna().any() else None
         if sv:
             q = pd.to_numeric(full[sv], errors="coerce")
-            q = q[np.isfinite(q)]
-            sr = (float(q.min()), float(q.max())) if len(q) else None
+            sr = (float(q.min()), float(q.max())) if q.notna().any() else None
         cmap = get_cmap(self.cmap_name.get())
         series = self._series_in_panel(c, panel, keys)
         ys_all, stats, eqs = [], [], []
@@ -3020,13 +3672,6 @@ class BoxplotApp(tk.Tk):
                 continue
             yv = pd.to_numeric(d[y], errors="coerce").to_numpy(float)
             ok = np.isfinite(yv)
-            if kind == "num":
-                ok &= np.isfinite(xv)
-            else:
-                ok &= pd.notna(xv)
-            if cv and zr:
-                zz_all = pd.to_numeric(d[cv], errors="coerce").to_numpy(float)
-                ok &= np.isfinite(zz_all)
             d, xv, yv = d[ok], xv[ok], yv[ok]
             if not len(yv):
                 continue
@@ -3050,12 +3695,10 @@ class BoxplotApp(tk.Tk):
             rows = d.index.to_numpy()
             if self.annotations:
                 for r, x, yy in zip(rows, xv, yv):
-                    rid = self._row_id(r)
-                    if rid is not None:
-                        rowpts[rid] = (x, float(yy))
+                    rowpts[int(r)] = (x, float(yy))
             if self.auto_extremes.get():
                 for name, i in (("Max", int(np.argmax(yv))), ("Min", int(np.argmin(yv)))):
-                    extremes.append((self._row_id(rows[i]), xv[i], float(yv[i]), f"{name} {yv[i]:.4g}"))
+                    extremes.append((int(rows[i]), xv[i], float(yv[i]), f"{name} {yv[i]:.4g}"))
             n = len(xv)
             if self.reg_line.get() and kind == "num" and n >= 3 and np.ptp(xv) > 0:
                 b1, b0 = np.polyfit(xv, yv, 1)
@@ -3126,10 +3769,10 @@ class BoxplotApp(tk.Tk):
         for s in series:
             y, col = s["y"], self._color_for(s["label"])
             cols = list(dict.fromkeys(([xcol] if xcol else []) + [y]))
-            d = s["df"][cols].dropna()
-            yv_arr = pd.to_numeric(d[y], errors="coerce").to_numpy(float)
-            ok = np.isfinite(yv_arr)
-            d, yv = d[ok], yv_arr[ok]
+            d = s["df"][cols].dropna(subset=[y])
+            yv = pd.to_numeric(d[y], errors="coerce")
+            d = d[yv.notna()]
+            yv = yv[yv.notna()].to_numpy(float)
             if not len(yv):
                 continue
             rows = d.index.to_numpy()
@@ -3139,10 +3782,6 @@ class BoxplotApp(tk.Tk):
                     codes, uniques = pd.factorize(d[xcol])
                     xv, cat_labels = codes.astype(float), list(uniques)
                 else:
-                    xok = np.isfinite(xv) if kind == "num" else pd.notna(xv)
-                    xv, yv, rows = xv[xok], yv[xok], rows[xok]
-                    if not len(yv):
-                        continue
                     order = np.argsort(xv, kind="stable")
                     xv, yv, rows = xv[order], yv[order], rows[order]
             else:
@@ -3157,12 +3796,10 @@ class BoxplotApp(tk.Tk):
             stats.append((s["label"], yv))
             if self.annotations:
                 for r, x, yy in zip(rows, xv, yv):
-                    rid = self._row_id(r)
-                    if rid is not None:
-                        rowpts[rid] = (x, float(yy))
+                    rowpts[int(r)] = (x, float(yy))
             if self.auto_extremes.get():
                 for name, i in (("Max", int(np.argmax(yv))), ("Min", int(np.argmin(yv)))):
-                    extremes.append((self._row_id(rows[i]), xv[i], float(yv[i]), f"{name} {yv[i]:.4g}"))
+                    extremes.append((int(rows[i]), xv[i], float(yv[i]), f"{name} {yv[i]:.4g}"))
         if not ys_all:
             return dict(empty=True)
         if cat_labels:
@@ -3179,10 +3816,9 @@ class BoxplotApp(tk.Tk):
         xcol, y = panel.get("xcol") or c["xcol"], panel["ycols"][0]
         cols = list(dict.fromkeys(([xcol] if xcol else []) + [y]))
         d = panel["df"][cols].dropna(subset=[y])
-        yv = pd.to_numeric(d[y], errors="coerce").to_numpy(float)
-        ok = np.isfinite(yv)
-        d = d[ok]
-        v = yv[ok]
+        yv = pd.to_numeric(d[y], errors="coerce")
+        d = d[yv.notna()]
+        v = yv[yv.notna()].to_numpy(float)
         rows = d.index.to_numpy()
         if xcol:
             xv, kind = self._xvalues(d[xcol])
@@ -3226,11 +3862,8 @@ class BoxplotApp(tk.Tk):
         run_pts &= ~out
         if run_pts.any():
             ax.scatter(x[run_pts], v[run_pts], s=50, marker="D", color="#fb8c00", zorder=5)
-        special = []
-        for i in np.where(out)[0]:
-            rid = self._row_id(rows[i])
-            lbl = f"#{rid + 2}" if rid is not None else f"#{rows[i]}"
-            special.append((rid, float(x[i]), float(v[i]), f"{lbl}\n{v[i]:.4g}"))
+        special = [(int(rows[i]), float(x[i]), float(v[i]), f"#{int(rows[i]) + 2}\n{v[i]:.4g}")
+                   for i in np.where(out)[0]]
         parts = []
         if out.any():
             parts.append(f"{int(out.sum())} điểm vượt giới hạn")
@@ -3238,16 +3871,11 @@ class BoxplotApp(tk.Tk):
             parts.append(f"{int(run_pts.sum())} điểm thuộc chuỗi ≥ 9 cùng phía")
         if parts:
             self._infos.append("Control chart: " + ", ".join(parts))
-        rowpts = {}
-        if self.annotations:
-            for r, a, b in zip(rows, x, v):
-                rid = self._row_id(r)
-                if rid is not None:
-                    rowpts[rid] = (float(a), float(b))
+        rowpts = ({int(r): (float(a), float(b)) for r, a, b in zip(rows, x, v)} if self.annotations else {})
         extremes = []
         if self.auto_extremes.get():
             for name, i in (("Max", int(np.argmax(v))), ("Min", int(np.argmin(v)))):
-                extremes.append((self._row_id(rows[i]), float(x[i]), float(v[i]), f"{name} {v[i]:.4g}"))
+                extremes.append((int(rows[i]), float(x[i]), float(v[i]), f"{name} {v[i]:.4g}"))
         if xcol and len(d) == n:
             idx = np.unique(np.linspace(0, n - 1, min(n, 20)).astype(int))
             ax.set_xticks(idx + 1, [str(d[xcol].iloc[i]) for i in idx])
@@ -3300,7 +3928,6 @@ class BoxplotApp(tk.Tk):
         ax2.axhline(80, color="gray", ls="--", lw=1)
         ax2.tick_params(labelsize=cm["tick_fs"])
         ax2.grid(False)
-        ax2.spines["top"].set_visible(not self.hide_spines.get())
         for xi, cv_ in zip(x, cum.values):
             ax2.text(xi, min(cv_ + 3, 103), f"{cv_:.0f}%", ha="center", fontsize=max(cm["tick_fs"] - 2, 6),
                      color="#c62828")
@@ -3376,16 +4003,13 @@ class BoxplotApp(tk.Tk):
         axs = self.fig.subplots(n, n, squeeze=False)
         gm = self.grid_mode.get()
         for i in range(n):
-            col_vals = pd.to_numeric(df[cols[i]], errors="coerce").to_numpy(float)
-            col_vals = col_vals[np.isfinite(col_vals)]
-            edges = np.histogram_bin_edges(col_vals if len(col_vals) else np.array([0.0, 1.0]), bins="auto")
+            edges = np.histogram_bin_edges(pd.to_numeric(df[cols[i]], errors="coerce").dropna(), bins="auto")
             for j in range(n):
                 ax = axs[i][j]
                 for lab, sub in series:
                     col = self._color_for(lab)
                     if i == j:
-                        v = pd.to_numeric(sub[cols[i]], errors="coerce").to_numpy(float)
-                        v = v[np.isfinite(v)]
+                        v = pd.to_numeric(sub[cols[i]], errors="coerce").dropna().to_numpy(float)
                         if len(v):
                             ax.hist(v, bins=edges, color=col, edgecolor=ec, linewidth=0.6, alpha=0.6)
                     else:
@@ -3459,7 +4083,7 @@ class BoxplotApp(tk.Tk):
         beyond = 0.0
         g = info.get("group")
         if g and g["multi_n"] >= 2 and not self.hide_xtick.get():
-            beyond = self._draw_group_levels(ax, g["boxes"], g["multi_n"], vv, tick_fs, rot)
+            beyond = self._draw_group_levels(g["boxes"], g["multi_n"], vv, tick_fs, rot)
 
         val_text = self.ytitle.get().strip() or info.get("val_label", "")
         oth_text = self.xtitle.get().strip() or info.get("oth_label", "")
@@ -3667,8 +4291,9 @@ class BoxplotApp(tk.Tk):
                 place(ax, (x, y), text, off, self.auto_arrow.get(), "#37474f", fs)
 
     # ----------------------------------------- Nhãn nhiều tầng trên trục nhóm
-    def _draw_group_levels(self, ax, boxes, n, vert, fs, rot=0):
+    def _draw_group_levels(self, boxes, n, vert, fs, rot=0):
         """Vẽ các tầng nhóm phía trên (gs[0..n-2]) bên dưới/ bên trái trục. Trả về bề dày thêm (pt)."""
+        ax = self.ax
         tx = ax.get_xaxis_transform() if vert else ax.get_yaxis_transform()
         arrow = dict(arrowstyle="-", color="gray", lw=0.8, shrinkA=0, shrinkB=0)
 
@@ -3719,7 +4344,7 @@ class BoxplotApp(tk.Tk):
         return start[n] - base
 
     # ------------------------------------------------------ Nhãn giá trị
-    def _annotate(self, ax, pos, vals, half, vert):
+    def _annotate(self, pos, vals, half, vert):
         st = boxplot_stats(vals)[0]
         sv = self.stat_vars
         items = []
@@ -3759,29 +4384,22 @@ class BoxplotApp(tk.Tk):
             kw = dict(fontsize=fs, clip_on=False)
             if where == POS_CENTER:
                 x, y = (pos, ty) if vert else (ty, pos)
-                ax.text(x, y, txt, ha="center", va="center", zorder=5,
-                        bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.75),
-                        **kw)
+                self.ax.text(x, y, txt, ha="center", va="center", zorder=5,
+                             bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.75),
+                             **kw)
             elif vert:
                 if where == POS_RIGHT:
-                    ax.text(pos + off, ty, txt, ha="left", va="center", **kw)
+                    self.ax.text(pos + off, ty, txt, ha="left", va="center", **kw)
                 else:
-                    ax.text(pos - off, ty, txt, ha="right", va="center", **kw)
+                    self.ax.text(pos - off, ty, txt, ha="right", va="center", **kw)
             else:
                 if where == POS_RIGHT:
-                    ax.text(ty, pos + off, txt, ha="center", va="bottom", **kw)
+                    self.ax.text(ty, pos + off, txt, ha="center", va="bottom", **kw)
                 else:
-                    ax.text(ty, pos - off, txt, ha="center", va="top", **kw)
+                    self.ax.text(ty, pos - off, txt, ha="center", va="top", **kw)
 
     def _on_hover(self, event):
-        if not self.hover_on.get():
-            changed = any(tp.get_visible() for tp in self._tips.values())
-            for tp in self._tips.values():
-                tp.set_visible(False)
-            if changed:
-                self.canvas.draw_idle()
-            return
-        if not self._hover:
+        if not self.hover_on.get() or not self._hover:
             return
         ax = event.inaxes
         changed = False
@@ -3796,12 +4414,11 @@ class BoxplotApp(tk.Tk):
                 self.canvas.draw_idle()
             return
         g, val = (event.xdata, event.ydata) if h["vert"] else (event.ydata, event.xdata)
-        v_lo, v_hi = ax.get_ylim() if h["vert"] else ax.get_xlim()
-        min_pad = abs(v_hi - v_lo) * 0.02 or 1e-6
         hit = None
         for it in h["items"]:
-            pad = max((it["hi"] - it["lo"]) * 0.03, min_pad)
-            if abs(g - it["pos"]) <= h["half"] and it["lo"] - pad <= val <= it["hi"] + pad:
+            v = it["vals"]
+            pad = (v.max() - v.min()) * 0.03
+            if abs(g - it["pos"]) <= h["half"] and v.min() - pad <= val <= v.max() + pad:
                 hit = it
                 break
         if hit is None:
@@ -3811,27 +4428,16 @@ class BoxplotApp(tk.Tk):
             if changed:
                 self.canvas.draw_idle()
             return
-        txt = hit.get("_tip_text")
-        if txt is None:
-            v = hit["vals"]
-            q1, med, q3 = np.percentile(v, [25, 50, 75])
-            sd = f"{np.std(v, ddof=1):.4g}" if len(v) > 1 else "–"
-            txt = (
-                f"{hit['label']}\nN = {len(v)}\nMean = {v.mean():.4g}   SD = {sd}\n"
-                f"Median = {med:.4g}\nQ1 / Q3 = {q1:.4g} / {q3:.4g}\nMin / Max = {v.min():.4g} / {v.max():.4g}"
-            )
-            hit["_tip_text"] = txt
+        v = hit["vals"]
+        q1, med, q3 = np.percentile(v, [25, 50, 75])
+        sd = f"{np.std(v, ddof=1):.4g}" if len(v) > 1 else "–"
+        tip.set_text(
+            f"{hit['label']}\nN = {len(v)}\nMean = {v.mean():.4g}   SD = {sd}\n"
+            f"Median = {med:.4g}\nQ1 / Q3 = {q1:.4g} / {q3:.4g}\nMin / Max = {v.min():.4g} / {v.max():.4g}")
         right = event.x > ax.bbox.x0 + 0.6 * ax.bbox.width
-        ha = "right" if right else "left"
-        if tip.get_visible() and tip.get_text() == txt and tip.get_ha() == ha:
-            last_xy = getattr(tip, "_last_px", None)
-            if last_xy is not None and abs(event.x - last_xy[0]) < 8 and abs(event.y - last_xy[1]) < 8:
-                return
-        tip._last_px = (event.x, event.y)
-        tip.set_text(txt)
         tip.xy = (event.xdata, event.ydata)
         tip.xyann = (-12 if right else 12, 12)
-        tip.set_ha(ha)
+        tip.set_ha("right" if right else "left")
         tip.set_visible(True)
         self.canvas.draw_idle()
 
@@ -3844,15 +4450,21 @@ class BoxplotApp(tk.Tk):
             self.tree.insert("", tk.END, values=[lab, len(v)] + [f"{x:.4g}" for x in nums])
 
     # ----------------------------------------------------------------- Lưu
-    def _export_figure(self, target, **extra_kw):
-        """Render biểu đồ ra đường dẫn file hoặc buffer với tuỳ chọn kích thước/DPI hiện tại."""
+    def save_image(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("PNG", "*.png"), ("PDF", "*.pdf"), ("SVG", "*.svg"),
+                       ("TIFF", "*.tiff"), ("JPEG", "*.jpg"), ("EPS", "*.eps")],
+        )
+        if not path:
+            return
         for tp in self._tips.values():
             tp.set_visible(False)              # không đưa chú thích di chuột vào ảnh
         try:
             dpi = max(50, int(self.export_dpi.get()))
         except (tk.TclError, ValueError):
             dpi = 300
-        kw = dict(dpi=dpi, transparent=bool(self.export_transp.get()), **extra_kw)
+        kw = dict(dpi=dpi, transparent=bool(self.export_transp.get()))
         old = self.fig.get_size_inches().copy()
         try:
             if self.export_custom.get():
@@ -3862,80 +4474,13 @@ class BoxplotApp(tk.Tk):
                 self.fig.set_size_inches(w_cm / 2.54, h_cm / 2.54, forward=False)
             else:
                 kw["bbox_inches"] = "tight"
-            self.fig.savefig(target, **kw)
-        finally:
-            self.fig.set_size_inches(*old, forward=False)
-            self.canvas.draw_idle()
-
-    def save_image(self):
-        path = filedialog.asksaveasfilename(
-            defaultextension=".png",
-            filetypes=[("PNG", "*.png"), ("PDF", "*.pdf"), ("SVG", "*.svg"),
-                       ("TIFF", "*.tiff"), ("JPEG", "*.jpg"), ("EPS", "*.eps")],
-        )
-        if not path:
-            return
-        try:
-            self._export_figure(path)
+            self.fig.savefig(path, **kw)
             self._set_status(f"✓ Đã lưu ảnh: {os.path.basename(path)}")
         except Exception as e:
             messagebox.showerror("Không lưu được ảnh", str(e))
-
-    def copy_image(self):
-        """Copy ảnh biểu đồ hiện tại vào clipboard (Windows CF_DIB)."""
-        if sys.platform != "win32":
-            messagebox.showinfo("Chưa hỗ trợ", "Copy ảnh vào clipboard hiện chỉ hỗ trợ trên Windows.")
-            return
-        try:
-            from PIL import Image
-            png_buf = io.BytesIO()
-            self._export_figure(png_buf, format="png")
-            png_buf.seek(0)
-            img = Image.open(png_buf)
-            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                bg = Image.new("RGB", img.size, (255, 255, 255))
-                rgba = img.convert("RGBA")
-                bg.paste(rgba, mask=rgba.split()[3])
-                img = bg
-            else:
-                img = img.convert("RGB")
-            bmp_buf = io.BytesIO()
-            img.save(bmp_buf, "BMP")
-            dib = bmp_buf.getvalue()[14:]      # bỏ 14 byte header BMP để lấy CF_DIB
-
-            u32 = ctypes.windll.user32
-            k32 = ctypes.windll.kernel32
-            k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-            k32.GlobalAlloc.restype = ctypes.c_void_p
-            k32.GlobalLock.argtypes = [ctypes.c_void_p]
-            k32.GlobalLock.restype = ctypes.c_void_p
-            k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-            u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-            u32.SetClipboardData.restype = ctypes.c_void_p
-
-            u32.OpenClipboard.argtypes = [ctypes.c_void_p]
-            u32.OpenClipboard.restype = ctypes.c_bool
-            if not u32.OpenClipboard(self.winfo_id()):
-                raise RuntimeError("Không mở được clipboard (đang bị ứng dụng khác khoá).")
-            try:
-                u32.EmptyClipboard()
-                h_mem = k32.GlobalAlloc(0x0042, len(dib))
-                if not h_mem:
-                    raise MemoryError("Không cấp phát được bộ nhớ clipboard.")
-                ptr = k32.GlobalLock(h_mem)
-                if not ptr:
-                    raise RuntimeError("Không khoá được vùng nhớ clipboard.")
-                try:
-                    ctypes.memmove(ptr, dib, len(dib))
-                finally:
-                    k32.GlobalUnlock(h_mem)
-                if not u32.SetClipboardData(8, h_mem):   # 8 = CF_DIB
-                    raise RuntimeError("Không ghi được ảnh vào clipboard.")
-            finally:
-                u32.CloseClipboard()
-            self._set_status("✓ Đã copy ảnh vào clipboard (Ctrl+V để dán)")
-        except Exception as e:
-            messagebox.showerror("Không copy được ảnh", str(e))
+        finally:
+            self.fig.set_size_inches(*old, forward=False)
+            self.canvas.draw_idle()
 
 
 if __name__ == "__main__":
