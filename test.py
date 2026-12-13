@@ -2596,7 +2596,7 @@ class BoxplotApp(tk.Tk):
         r_uni = ttk.Frame(f)
         r_uni._is_row = True
         r_uni.pack(fill=tk.X, pady=(4, 0))
-        self.uniform_color_on = tk.BooleanVar(value=False)
+        self.uniform_color_on = tk.BooleanVar(value=True)
         self.uniform_color_on.trace_add("write", self._on_uniform_toggle)
         self.uniform_color = "#9ecae1"
         ttk.Checkbutton(
@@ -2620,7 +2620,7 @@ class BoxplotApp(tk.Tk):
         f.pack(fill=tk.X, pady=6)
         self._simple_color_row(f, "Màu viền / râu / median", "edge_color")
         r = self._row(f, "Độ dày viền:")
-        self.lw_var = self._var(tk.DoubleVar, 1.0)
+        self.lw_var = self._var(tk.DoubleVar, 0.5)
         ttk.Spinbox(r, from_=0.5, to=4, increment=0.5, width=5, state="readonly",
                     textvariable=self.lw_var).pack(side=tk.LEFT, padx=6)
         r = self._row(f, "Độ rộng hộp:")
@@ -2641,14 +2641,14 @@ class BoxplotApp(tk.Tk):
         ttk.Combobox(r, textvariable=self.out_shape, values=list(MARKERS),
                      state="readonly", width=18).pack(side=tk.LEFT, padx=6)
         r = self._row(f, "Kích thước:")
-        self.out_size = self._var(tk.IntVar, 6)
+        self.out_size = self._var(tk.IntVar, 2)
         ttk.Spinbox(r, from_=2, to=20, width=5, state="readonly",
                     textvariable=self.out_size).pack(side=tk.LEFT, padx=6)
         self._simple_color_row(f, "Màu điểm ngoại lai", "out_color")
 
         f = ttk.LabelFrame(t, text="Khác", padding=6)
         f.pack(fill=tk.X, pady=6)
-        self.var_mean = self._var(tk.BooleanVar, True)
+        self.var_mean = self._var(tk.BooleanVar, False)
         r = ttk.Frame(f)
         r._is_row = True          # để ẩn/hiện cả hàng (ô tick + hình đánh dấu trung bình)
         r.pack(fill=tk.X)
@@ -2706,7 +2706,7 @@ class BoxplotApp(tk.Tk):
 
         combo("Bar – thống kê:", "bar_stat", list(BAR_STATS), "Trung bình")
         combo("Bar / Interval – sai số:", "err_mode", ERR_MODES, "CI 95%")
-        check("Bar: hiện giá trị trên cột", "bar_labels", True)
+        check("Bar: hiện giá trị trên cột", "bar_labels", False)
         check("Bar: hiển thị giá trị dọc (90°)", "bar_label_vert", False)
         spin("Số cột / ô (Histogram, Hexbin; 0 = tự động):", "bins", 0, 200, 5, 0)
         combo("Histogram – hiển thị:", "hist_stat", HIST_STATS, HIST_STATS[0])
@@ -2825,7 +2825,7 @@ class BoxplotApp(tk.Tk):
         self.hide_title = self._var(tk.BooleanVar, False)
         self.hide_ytitle = self._var(tk.BooleanVar, False)
         self.hide_xtitle = self._var(tk.BooleanVar, False)
-        self.hide_valtick = self._var(tk.BooleanVar, False)
+        self.hide_valtick = self._var(tk.BooleanVar, True)
         self.hide_xtick = self._var(tk.BooleanVar, False)
         self.hide_legend = self._var(tk.BooleanVar, False)
         self.hide_spines = self._var(tk.BooleanVar, False)
@@ -5316,7 +5316,6 @@ class BoxplotApp(tk.Tk):
     def _draw_refs(self, ax, vv, allv, tick_fs):
         """Đường kẻ / vùng tô tham chiếu; mặc định đặt giá trị ngay trên trục giá trị (Y)."""
         extra_pad = 0.0
-        fs = max(tick_fs - 1, 7)
 
         def ref_text(lbl, val, include_label=True):
             val_s = self._fmt_ref_num(val)
@@ -5330,7 +5329,6 @@ class BoxplotApp(tk.Tk):
             if not txt:
                 return 0.0
             is_right = side_mode == "Trên trục Y (phải)"
-            badge = dict(boxstyle="round,pad=0.2", fc=d["color"], ec=d["color"], alpha=0.96)
             if vv:
                 ax.annotate(
                     txt,
@@ -5340,15 +5338,13 @@ class BoxplotApp(tk.Tk):
                     textcoords="offset points",
                     ha="left" if is_right else "right",
                     va="center",
-                    color="white",
-                    fontsize=fs,
-                    fontweight="bold",
+                    color=d["color"],
+                    fontsize=tick_fs,
                     zorder=9,
                     annotation_clip=False,
-                    bbox=badge,
                     arrowprops=dict(arrowstyle="-", color=d["color"], lw=1.1, shrinkA=0, shrinkB=0),
                 )
-                return 0.0 if is_right else max(0.0, len(txt) * fs * 0.52 - 14.0)
+                return 0.0 if is_right else max(0.0, len(txt) * tick_fs * 0.52 - 14.0)
             ax.annotate(
                 txt,
                 xy=(val, 1 if is_right else 0),
@@ -5357,15 +5353,13 @@ class BoxplotApp(tk.Tk):
                 textcoords="offset points",
                 ha="center",
                 va="bottom" if is_right else "top",
-                color="white",
-                fontsize=fs,
-                fontweight="bold",
+                color=d["color"],
+                fontsize=tick_fs,
                 zorder=9,
                 annotation_clip=False,
-                bbox=badge,
                 arrowprops=dict(arrowstyle="-", color=d["color"], lw=1.1, shrinkA=0, shrinkB=0),
             )
-            return 0.0 if is_right else max(0.0, fs * 1.4)
+            return 0.0 if is_right else max(0.0, tick_fs * 1.4)
 
         for d in self.ref_lines:
             v = self._ref_value(d["value"], allv)
@@ -5396,13 +5390,12 @@ class BoxplotApp(tk.Tk):
                     extra_pad = max(extra_pad, draw_axis_badge(lo_b, self._fmt_ref_num(lo_b), side))
                     extra_pad = max(extra_pad, draw_axis_badge(hi_b, self._fmt_ref_num(hi_b), side))
                     if d["label"]:
-                        box_kw = dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.78)
                         if vv:
                             ax.text(0.5, lv, d["label"], transform=ax.get_yaxis_transform(),
-                                    ha="center", va="center", color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                                    ha="center", va="center", color=d["color"], fontsize=tick_fs, zorder=6)
                         else:
                             ax.text(lv, 0.5, d["label"], transform=ax.get_xaxis_transform(),
-                                    ha="center", va="center", color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                                    ha="center", va="center", color=d["color"], fontsize=tick_fs, zorder=6)
                 else:
                     txt = ref_text(d["label"], v, include_label=bool(d.get("axis_label", False)))
                     extra_pad = max(extra_pad, draw_axis_badge(v, txt, side))
@@ -5410,15 +5403,14 @@ class BoxplotApp(tk.Tk):
                 txt = ref_text(d["label"], v, include_label=True) if not band else d["label"]
                 if txt:
                     right = side == "Trong hình (bên phải)"
-                    box_kw = dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75)
                     if vv:
                         ax.text(0.995 if right else 0.005, lv, txt, transform=ax.get_yaxis_transform(),
                                 ha="right" if right else "left", va="center" if band else "bottom",
-                                color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                                color=d["color"], fontsize=tick_fs, zorder=6)
                     else:
                         ax.text(lv, 0.99 if right else 0.01, txt, transform=ax.get_xaxis_transform(),
                                 ha="center" if band else "left", va="top" if right else "bottom",
-                                color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                                color=d["color"], fontsize=tick_fs, zorder=6)
         return extra_pad
 
     # ----------------------------------------------- chú giải, tiêu đề
