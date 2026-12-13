@@ -56,6 +56,101 @@ CONNECT_MODES = ["Không", "Nối trung bình", "Nối median"]
 CMAP_NAMES = ["viridis", "plasma", "coolwarm", "Spectral", "Blues", "YlOrRd"]
 
 
+def enable_dpi_awareness():
+    """Bật chế độ sắc nét trên màn hình Windows High-DPI."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+SAMPLE_DATASETS = {
+    "sx": "Chất lượng sản xuất (Boxplot / Control / Pareto)",
+    "kd": "Kinh doanh & Bán hàng (Bar / Đường / Tròn)",
+    "tq": "Tương quan & Phân phối (Scatter / Hist / Heatmap)",
+}
+
+
+def build_sample_dataset(kind="sx"):
+    """Tạo bộ dữ liệu mẫu thực tế để người dùng trải nghiệm ngay."""
+    rng = np.random.default_rng(42)
+    if kind == "kd":
+        months = pd.date_range("2026-01-01", periods=12, freq="MS")
+        rows = []
+        for khu in ("Miền Bắc", "Miền Trung", "Miền Nam"):
+            base = {"Miền Bắc": 420, "Miền Trung": 260, "Miền Nam": 510}[khu]
+            for m_idx, m in enumerate(months):
+                for kenh in ("Online", "Đại lý"):
+                    mult = 1.15 if kenh == "Online" else 0.95
+                    rev = round(base * mult * (1 + 0.03 * m_idx) + rng.normal(0, 28), 1)
+                    cost = round(rev * rng.uniform(0.58, 0.72), 1)
+                    rows.append({
+                        "Tháng": m,
+                        "Khu_vực": khu,
+                        "Kênh": kenh,
+                        "Doanh_thu": rev,
+                        "Chi_phí": cost,
+                        "Lợi_nhuận": round(rev - cost, 1),
+                        "Số_đơn": int(max(10, rev * rng.uniform(1.8, 2.6))),
+                    })
+        df = pd.DataFrame(rows)
+        return df, "Dữ liệu mẫu: Kinh doanh (72 dòng)", dict(
+            chart="Biểu đồ cột (Bar)", y=["Doanh_thu"], groups=["Khu_vực", "Kênh"], x=["Tháng"],
+        )
+    if kind == "tq":
+        n = 90
+        nhom = rng.choice(["Vật liệu A", "Vật liệu B", "Vật liệu C"], size=n, p=[0.4, 0.35, 0.25])
+        toc_do = np.round(rng.uniform(20, 80, size=n), 1)
+        ap_suat = np.round(2.5 + 0.04 * toc_do + rng.normal(0, 0.45, size=n), 2)
+        bonus = np.where(nhom == "Vật liệu A", 8.0, np.where(nhom == "Vật liệu B", 2.0, -4.0))
+        nang_suat = np.round(45 + 0.85 * toc_do + bonus + rng.normal(0, 5.2, size=n), 1)
+        do_nham = np.round(np.clip(3.8 - 0.025 * toc_do + rng.normal(0, 0.35, size=n), 0.4, 5.0), 2)
+        tieu_hao = np.round(12 + 0.32 * toc_do + 1.8 * ap_suat + rng.normal(0, 2.2, size=n), 1)
+        df = pd.DataFrame({
+            "Vật_liệu": nhom,
+            "Tốc_độ": toc_do,
+            "Áp_suat": ap_suat,
+            "Năng_suất": nang_suat,
+            "Độ_nhám": do_nham,
+            "Tiêu_hao": tieu_hao,
+        })
+        return df, "Dữ liệu mẫu: Tương quan (90 dòng)", dict(
+            chart="Scatter (+ hồi quy)", y=["Năng_suất"], groups=["Vật_liệu"], x=["Tốc_độ"],
+        )
+    # Mặc định: Chất lượng sản xuất
+    rows = []
+    dates = pd.date_range("2026-10-01", periods=60, freq="D")
+    lois = ["Xước bề mặt", "Sai kích thước", "Bọt khí", "Cong vênh", "Nứt mép"]
+    loi_p = [0.38, 0.28, 0.18, 0.10, 0.06]
+    for i in range(60):
+        may = ["Máy 1", "Máy 2", "Máy 3"][i % 3]
+        ca = "Ca ngày" if (i // 3) % 2 == 0 else "Ca đêm"
+        shift = {"Máy 1": 0.0, "Máy 2": 0.35, "Máy 3": -0.20}[may] + (0.15 if ca == "Ca đêm" else 0.0)
+        kt = round(10.0 + shift + rng.normal(0, 0.28), 3)
+        if i in (14, 41):
+            kt = round(kt + 1.15, 3)   # điểm ngoại lai / vượt kiểm soát
+        ben = round(240 - 12 * abs(kt - 10.0) + rng.normal(0, 6.5), 1)
+        nhiet = round(180 + (4.5 if may == "Máy 2" else 0.0) + rng.normal(0, 2.8), 1)
+        rows.append({
+            "Ngày": dates[i],
+            "Máy": may,
+            "Ca": ca,
+            "Loại_lỗi": rng.choice(lois, p=loi_p),
+            "Kích_thước_mm": kt,
+            "Độ_bền_MPa": ben,
+            "Nhiệt_độ_C": nhiet,
+        })
+    df = pd.DataFrame(rows)
+    return df, "Dữ liệu mẫu: Sản xuất (60 dòng)", dict(
+        chart="Boxplot", y=["Kích_thước_mm"], groups=["Máy", "Ca"], x=["Ngày"],
+    )
+
+
 def available_fonts():
     names = {f.name for f in font_manager.fontManager.ttflist}
     return [FONT_DEFAULT] + [n for n in FONT_CANDIDATES if n in names]
@@ -91,6 +186,32 @@ CHARTS = {
     "Heatmap tương quan": "heatmap",
     "Ma trận scatter": "matrix",
 }
+CHART_CATEGORIES = {
+    "Tất cả (17)": list(CHARTS),
+    "So sánh nhóm": [
+        "Boxplot", "Violin", "Individual value (điểm rải)",
+        "Interval plot (trung bình ± sai số)", "Biểu đồ cột (Bar)",
+    ],
+    "Phân phối": [
+        "Histogram", "Mật độ (KDE)", "ECDF (phân phối tích luỹ)",
+        "Probability plot (Q–Q chuẩn)",
+    ],
+    "Tương quan & Thời gian": [
+        "Scatter (+ hồi quy)", "Đường / chuỗi thời gian",
+        "Hexbin (mật độ 2D)", "Heatmap tương quan", "Ma trận scatter",
+    ],
+    "Chất lượng & Phân loại": [
+        "Control chart (I-chart)", "Pareto", "Tròn / Donut",
+    ],
+}
+QUICK_CHARTS = [
+    ("Boxplot", "Boxplot"),
+    ("Cột (Bar)", "Biểu đồ cột (Bar)"),
+    ("Histogram", "Histogram"),
+    ("Scatter", "Scatter (+ hồi quy)"),
+    ("Đường", "Đường / chuỗi thời gian"),
+    ("Pareto", "Pareto"),
+]
 GROUP_CHARTS = {"box", "violin", "strip", "interval", "bar"}
 CHART_HINTS = {
     "box": "Cần: biến Y (chọn nhiều + nhóm → tự chia khung theo Y). Nhóm tối đa 4 biến.",
@@ -296,6 +417,12 @@ STAT_CHOICES = [
 ]
 
 LINE_STYLES = {"Nét liền": "-", "Nét đứt": "--", "Chấm": ":", "Gạch-chấm": "-."}
+REF_SIDES = [
+    "Trên trục Y (trái)",
+    "Trên trục Y (phải)",
+    "Trong hình (bên phải)",
+    "Trong hình (bên trái)",
+]
 LEG_LOCS = {
     "Tự động": "best", "Trên phải": "upper right", "Trên trái": "upper left",
     "Dưới phải": "lower right", "Dưới trái": "lower left", "Ngoài bên phải": "outside",
@@ -699,7 +826,10 @@ class WorksheetWindow(tk.Toplevel):
         self.app = app
         self.model = app.sheet
         self.title("Worksheet – nhập / sửa dữ liệu")
-        self.geometry("940x600")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(1040, max(760, sw - 80)), min(640, max(480, sh - 100))
+        self.geometry(f"{w}x{h}")
+        self.configure(bg=getattr(app, "_bg", "#f4f6f9"))
         self.cur = [0, 0]            # (dòng, cột) của ô hiện tại
         self.sel_col = None
         self._entry = self._edit_var = self._edit_cell = None
@@ -741,14 +871,23 @@ class WorksheetWindow(tk.Toplevel):
         self.config(menu=menubar)
 
         bar = ttk.Frame(self)
-        bar.pack(fill=tk.X, padx=6, pady=(6, 2))
+        bar.pack(fill=tk.X, padx=8, pady=(8, 4))
         for text, cmd in [("↶", self.undo), ("↷", self.redo), ("➕ Dòng", self.add_row),
                           ("➖ Dòng", self.del_rows), ("➕ Cột", self.add_col), ("➖ Cột", self.del_col),
                           ("✏️ Tên cột", self.rename_col), ("A→Z", lambda: self.sort(True)),
-                          ("Z→A", lambda: self.sort(False)), ("📋 Dán", self.paste)]:
-            ttk.Button(bar, text=text, command=cmd, width=8 if len(text) > 2 else 3).pack(side=tk.LEFT, padx=1)
-        ttk.Button(bar, text="▶ Cập nhật ngay", command=self.push_now).pack(side=tk.RIGHT)
-        ttk.Checkbutton(bar, text="Tự cập nhật biểu đồ", variable=self.app.sheet_auto).pack(side=tk.RIGHT, padx=8)
+                          ("Z→A", lambda: self.sort(False)), ("📋 Dán ô", self.paste),
+                          ("📥 Dán bảng mới", self.paste_table)]:
+            ttk.Button(bar, text=text, command=cmd).pack(side=tk.LEFT, padx=2)
+        ttk.Button(bar, text="📊 Cập nhật & Vẽ (F5)", style="Accent.TButton",
+                   command=self.push_and_draw).pack(side=tk.RIGHT)
+        ttk.Checkbutton(bar, text="Tự cập nhật", variable=self.app.sheet_auto).pack(side=tk.RIGHT, padx=8)
+
+        tip_bar = ttk.Label(
+            self,
+            text="Mẹo: Gõ trực tiếp hoặc bấm đúp để sửa ô  •  Ctrl+V để dán vùng từ Excel  •  Bấm đúp tiêu đề cột để đổi tên",
+            style="Hint.TLabel",
+        )
+        tip_bar.pack(fill=tk.X, padx=8, pady=(0, 4))
 
         body = ttk.Frame(self)
         body.pack(fill=tk.BOTH, expand=True, padx=6)
@@ -831,7 +970,10 @@ class WorksheetWindow(tk.Toplevel):
             tree.column(cid, width=self._widths.get(j, min(220, max(90, 9 * len(m.cols[j]) + 36))),
                         minwidth=50, stretch=False, anchor="w")
         for i, row in enumerate(m.rows):
-            tree.insert("", "end", iid=str(i), text=str(i + 2), values=row)
+            tree.insert("", "end", iid=str(i), text=str(i + 2), values=row,
+                        tags=("even" if i % 2 else "odd",))
+        tree.tag_configure("odd", background="#ffffff")
+        tree.tag_configure("even", background="#f7f9fc")
         tree.yview_moveto(top)
         self._select_row_only(self.cur[0])
         self._update_info()
@@ -912,6 +1054,10 @@ class WorksheetWindow(tk.Toplevel):
         self.app._sheet_changed()
         self.refresh_headings()
         self._update_info()
+
+    def push_and_draw(self):
+        self.push_now()
+        self.app.draw()
 
     def close(self):
         self.commit_edit()
@@ -1295,7 +1441,7 @@ class ScrollFrame(ttk.Frame):
 
     def __init__(self, parent, width=340):
         super().__init__(parent)
-        self.canvas = tk.Canvas(self, width=width, highlightthickness=0)
+        self.canvas = tk.Canvas(self, width=width, highlightthickness=0, bg="#f4f6f9")
         sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1438,9 +1584,15 @@ class OrderDialog(tk.Toplevel):
 
 class BoxplotApp(tk.Tk):
     def __init__(self):
+        enable_dpi_awareness()
         super().__init__()
         self.title("Mini-Minitab – Biểu đồ thống kê")
-        self.geometry("1420x840")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(1440, max(980, sw - 48))
+        h = min(860, max(640, sh - 72))
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
+        self.minsize(960, 620)
+        self._setup_style()
 
         self.df = None
         self.plotted = False          # đã vẽ ít nhất 1 lần -> tự vẽ lại khi đổi tuỳ chọn
@@ -1476,9 +1628,23 @@ class BoxplotApp(tk.Tk):
         self.swatches = {}
         self._attr_swatch = {}
         self.group_cmbs = []
+        self._y_all = []
+        self._y_selected = set()
+        self._x_all = []
+        self._x_selected = set()
+        self._stats_visible = True
+        self._stats_sort = (None, False)
+        self._quick_btns = {}
+        self._cat_btns = {}
+        self._chart_tabs = []
+        self._active_tab_id = None
+        self._tab_seq = 0
+        self._current_df_label = ""
 
+        self._build_menubar()
         self._build_ui()
         self._default_profile = self.profile_to_dict()
+        self._init_chart_tabs()
         self.bind_all("<MouseWheel>", self._on_wheel)
         self.bind_all("<Button-4>", self._on_wheel)
         self.bind_all("<Button-5>", self._on_wheel)
@@ -1486,11 +1652,145 @@ class BoxplotApp(tk.Tk):
         self.bind("<Control-S>", lambda e: self._ui_save())
         self.bind("<Control-o>", lambda e: self.open_file())
         self.bind("<Control-O>", lambda e: self.open_file())
+        self.bind("<Control-w>", lambda e: self.open_worksheet())
+        self.bind("<Control-W>", lambda e: self.open_worksheet())
+        self.bind("<Control-t>", lambda e: self._new_chart_tab())
+        self.bind("<Control-T>", lambda e: self._new_chart_tab())
+        self.bind("<Control-Shift-V>", lambda e: self.paste_from_clipboard())
+        self.bind("<Control-Shift-v>", lambda e: self.paste_from_clipboard())
+        self.bind("<Control-Shift-S>", lambda e: self.save_image())
+        self.bind("<Control-Shift-s>", lambda e: self.save_image())
         self.bind("<F5>", lambda e: self.draw())
         self.bind("<Control-Return>", lambda e: self.draw())
         self.bind("<Control-Shift-C>", lambda e: self.copy_image())
         self.bind("<Control-Shift-c>", lambda e: self.copy_image())
         self._startup_profile()
+        self._refresh_readiness()
+
+    def _setup_style(self):
+        style = ttk.Style(self)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        self._bg = "#f4f6f9"
+        self._card = "#ffffff"
+        self._border = "#d5dce6"
+        self._accent = "#1a73e8"
+        self._accent_hover = "#1557b0"
+        self._fg = "#1f2937"
+        self._muted = "#5f6b7a"
+        font_fam = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
+        self._ui_font = (font_fam, 9)
+        self._ui_font_bold = (font_fam, 9, "bold")
+
+        self.configure(bg=self._bg)
+        self.option_add("*Font", self._ui_font)
+        self.option_add("*TCombobox*Listbox.Font", self._ui_font)
+
+        style.configure(".", background=self._bg, foreground=self._fg, font=self._ui_font)
+        style.configure("TFrame", background=self._bg)
+        style.configure("Card.TFrame", background=self._card)
+        style.configure("TopBar.TFrame", background=self._card)
+        style.configure("TLabel", background=self._bg, foreground=self._fg)
+        style.configure("Card.TLabel", background=self._card, foreground=self._fg)
+        style.configure("Muted.TLabel", background=self._bg, foreground=self._muted)
+        style.configure("Title.TLabel", background=self._card, foreground=self._fg, font=(font_fam, 14, "bold"))
+        style.configure("SubTitle.TLabel", background=self._card, foreground=self._muted, font=(font_fam, 10))
+        style.configure("Hint.TLabel", background="#eef4ff", foreground="#1e40af", padding=(8, 6))
+        style.configure("ReadyOk.TLabel", background="#e8f5e9", foreground="#137333", padding=(8, 5), font=self._ui_font_bold)
+        style.configure("ReadyWarn.TLabel", background="#fff8e1", foreground="#9a5b00", padding=(8, 5))
+        style.configure("ReadyInfo.TLabel", background="#eef2f7", foreground=self._muted, padding=(8, 5))
+
+        style.configure("TLabelframe", background=self._bg, bordercolor=self._border, relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background=self._bg, foreground="#1e3a5f", font=self._ui_font_bold)
+
+        style.configure("TButton", padding=(8, 4), background="#ffffff", foreground=self._fg,
+                        bordercolor=self._border, relief="solid", borderwidth=1)
+        style.map("TButton",
+                  background=[("active", "#eef2f7"), ("pressed", "#e2e8f0")],
+                  bordercolor=[("active", "#9aa8bc")])
+
+        style.configure("Accent.TButton", padding=(10, 6), background=self._accent, foreground="#ffffff",
+                        bordercolor=self._accent, font=self._ui_font_bold, borderwidth=1)
+        style.map("Accent.TButton",
+                  background=[("active", self._accent_hover), ("pressed", "#11468f")],
+                  bordercolor=[("active", self._accent_hover)])
+
+        style.configure("Pill.TButton", padding=(7, 3), background="#f1f4f9", foreground=self._fg,
+                        bordercolor="#dce3ec", borderwidth=1)
+        style.map("Pill.TButton", background=[("active", "#e2e9f4")])
+
+        style.configure("PillActive.TButton", padding=(7, 3), background="#dceafe", foreground="#1557b0",
+                        bordercolor="#8ab4f8", font=self._ui_font_bold, borderwidth=1)
+        style.map("PillActive.TButton", background=[("active", "#cde1fe")])
+
+        style.configure("TCheckbutton", background=self._bg, foreground=self._fg)
+        style.configure("TCombobox", padding=(4, 3), fieldbackground="#ffffff", background="#ffffff")
+        style.configure("TSpinbox", padding=(4, 3), fieldbackground="#ffffff", background="#ffffff")
+        style.configure("TEntry", padding=(4, 3), fieldbackground="#ffffff")
+
+        style.configure("TNotebook", background=self._bg, borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(9, 5), background="#e6ebf2", foreground=self._muted,
+                        font=self._ui_font)
+        style.map("TNotebook.Tab",
+                  background=[("selected", self._bg), ("active", "#eef2f7")],
+                  foreground=[("selected", self._accent)],
+                  font=[("selected", self._ui_font_bold)])
+
+        style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
+                        foreground=self._fg, rowheight=24, bordercolor=self._border)
+        style.configure("Treeview.Heading", background="#eef2f7", foreground=self._fg,
+                        font=self._ui_font_bold, padding=(4, 4))
+        style.map("Treeview.Heading", background=[("active", "#dfe6f0")])
+        style.configure("TPanedwindow", background="#dde3ec")
+
+    def _build_menubar(self):
+        menubar = tk.Menu(self)
+        m_file = tk.Menu(menubar, tearoff=0)
+        m_file.add_command(label="📂 Mở file CSV / Excel…   Ctrl+O", command=self.open_file)
+        m_file.add_command(label="📋 Dán bảng từ Excel   Ctrl+Shift+V", command=self.paste_from_clipboard)
+        m_file.add_command(label="📝 Mở Worksheet nhập / sửa…   Ctrl+W", command=self.open_worksheet)
+        m_sample = tk.Menu(m_file, tearoff=0)
+        for key, label in SAMPLE_DATASETS.items():
+            m_sample.add_command(label=label, command=lambda k=key: self._load_sample(k))
+        m_file.add_cascade(label="✨ Tải dữ liệu mẫu", menu=m_sample)
+        m_file.add_separator()
+        m_file.add_command(label="💾 Lưu ảnh biểu đồ…   Ctrl+Shift+S", command=self.save_image)
+        m_file.add_command(label="📋 Copy ảnh biểu đồ   Ctrl+Shift+C", command=self.copy_image)
+        m_file.add_separator()
+        m_file.add_command(label="Thoát", command=self.destroy)
+        menubar.add_cascade(label="Tệp", menu=m_file)
+
+        m_chart = tk.Menu(menubar, tearoff=0)
+        m_chart.add_command(label="📊 Vẽ / cập nhật biểu đồ   F5", command=self.draw)
+        m_chart.add_command(label="➕ Tab hình mới   Ctrl+T", command=self._new_chart_tab)
+        m_chart.add_command(label="❐ Nhân bản tab hình hiện tại", command=self._duplicate_chart_tab)
+        m_chart.add_command(label="◫ Ẩn / hiện bảng thống kê mô tả", command=self._toggle_stats)
+        m_chart.add_separator()
+        for cat, names in CHART_CATEGORIES.items():
+            if cat.startswith("Tất cả"):
+                continue
+            sub = tk.Menu(m_chart, tearoff=0)
+            for nm in names:
+                sub.add_command(label=nm, command=lambda n=nm: self._select_chart_type(n))
+            m_chart.add_cascade(label=cat, menu=sub)
+        m_chart.add_separator()
+        m_chart.add_command(label="↺ Khôi phục tuỳ chọn mặc định", command=self._reset_defaults)
+        menubar.add_cascade(label="Biểu đồ", menu=m_chart)
+
+        m_prof = tk.Menu(menubar, tearoff=0)
+        m_prof.add_command(label="💾 Lưu profile đang chọn   Ctrl+S", command=self._ui_save)
+        m_prof.add_command(label="➕ Lưu thành profile mới…", command=self._ui_save_as)
+        m_prof.add_command(label="📂 Nạp profile đang chọn", command=self._ui_load)
+        m_prof.add_command(label="🗑 Xoá profile đang chọn", command=self._ui_delete)
+        m_prof.add_separator()
+        m_prof.add_command(label="📤 Xuất profile ra file…", command=self._ui_export)
+        m_prof.add_command(label="📥 Nhập profile từ file…", command=self._ui_import)
+        menubar.add_cascade(label="Profile", menu=m_prof)
+
+        m_help = tk.Menu(menubar, tearoff=0)
+        m_help.add_command(label="⌨ Phím tắt & Hướng dẫn nhanh", command=self._show_shortcuts)
+        menubar.add_cascade(label="Hướng dẫn", menu=m_help)
+        self.config(menu=menubar)
 
     # ------------------------------------------------------------ helpers
     def _on_wheel(self, e):
@@ -1500,6 +1800,9 @@ class BoxplotApp(tk.Tk):
             return
         up = getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0
         while w is not None:
+            if isinstance(w, (tk.Listbox, ttk.Treeview)):
+                if w.yview() != (0.0, 1.0):
+                    return   # để widget tự cuộn mà không cuộn lồng khung ngoài
             if isinstance(w, ScrollFrame):
                 if w.canvas.yview() != (0.0, 1.0):
                     w.canvas.yview_scroll(-1 if up else 1, "units")
@@ -1649,11 +1952,43 @@ class BoxplotApp(tk.Tk):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
+        # Thanh công cụ nhanh phía trên
+        topbar = ttk.Frame(self, style="TopBar.TFrame", padding=(8, 6))
+        topbar.pack(fill=tk.X)
+        ttk.Separator(self, orient="horizontal").pack(fill=tk.X)
+
+        ttk.Button(topbar, text="📂 Mở file", command=self.open_file).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(topbar, text="📋 Dán từ Excel", command=self.paste_from_clipboard).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(topbar, text="📝 Worksheet", command=self.open_worksheet).pack(side=tk.LEFT, padx=(0, 4))
+
+        mb_sample = ttk.Menubutton(topbar, text="✨ Dữ liệu mẫu")
+        mb_sample.pack(side=tk.LEFT, padx=(0, 6))
+        m_sample = tk.Menu(mb_sample, tearoff=0)
+        for key, label in SAMPLE_DATASETS.items():
+            m_sample.add_command(label=label, command=lambda k=key: self._load_sample(k))
+        mb_sample.config(menu=m_sample)
+
+        ttk.Separator(topbar, orient="vertical").pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=2)
+        ttk.Label(topbar, text="Nhanh:", style="Card.TLabel", foreground=self._muted).pack(side=tk.LEFT, padx=(0, 4))
+        for short, full in QUICK_CHARTS:
+            b = ttk.Button(topbar, text=short, style="Pill.TButton",
+                           command=lambda n=full: self._select_chart_type(n))
+            b.pack(side=tk.LEFT, padx=2)
+            self._quick_btns[full] = b
+
+        self.btn_toggle_stats = ttk.Button(topbar, text="◫ Ẩn bảng TK", style="Pill.TButton",
+                                           command=self._toggle_stats)
+        self.btn_toggle_stats.pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(topbar, text="💾 Lưu ảnh", command=self.save_image).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(topbar, text="📋 Copy ảnh", command=self.copy_image).pack(side=tk.RIGHT, padx=(4, 0))
+        self.btn_top_draw = ttk.Button(topbar, text="📊 Vẽ (F5)", style="Accent.TButton", command=self.draw)
+        self.btn_top_draw.pack(side=tk.RIGHT, padx=(6, 0))
+
         pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         pane.pack(fill=tk.BOTH, expand=True)
         self.main_pane = pane
 
-        left = ttk.Frame(pane, padding=6)
+        left = ttk.Frame(pane, padding=(8, 6, 6, 8))
         pane.add(left, weight=0)
         self._left = left
 
@@ -1663,9 +1998,10 @@ class BoxplotApp(tk.Tk):
         pf.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(pf, text="Profile:").pack(side=tk.LEFT)
         self.cmb_profile = ttk.Combobox(pf, textvariable=self.profile_var, values=[],
-                                        state="readonly", width=16)
+                                        state="readonly", width=15)
         self.cmb_profile.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
         ttk.Button(pf, text="Nạp", width=5, command=self._ui_load).pack(side=tk.LEFT)
+        ttk.Button(pf, text="💾", width=3, command=self._ui_save).pack(side=tk.LEFT, padx=(2, 0))
         mb = ttk.Menubutton(pf, text="⋯", width=3)
         mb.pack(side=tk.LEFT, padx=(2, 0))
         menu = tk.Menu(mb, tearoff=0)
@@ -1688,7 +2024,7 @@ class BoxplotApp(tk.Tk):
         self.nb = nb
         tabs = []
         for title in ("Dữ liệu", "Kiểu", "Giá trị", "Trục", "Đường", "Giao diện"):
-            sf = ScrollFrame(nb, width=410)
+            sf = ScrollFrame(nb, width=415)
             nb.add(sf, text=title)
             self._tab_frames.append(sf)
             tabs.append(sf.body)
@@ -1700,8 +2036,11 @@ class BoxplotApp(tk.Tk):
         self._build_look_tab(tabs[5])
         self._setup_visibility()
 
-        self.btn_draw = ttk.Button(left, text="📊 Vẽ biểu đồ   (F5)", command=self.draw)
-        self.btn_draw.pack(fill=tk.X, pady=(8, 4))
+        self.lbl_ready = ttk.Label(left, text="", style="ReadyInfo.TLabel", wraplength=395)
+        self.lbl_ready.pack(fill=tk.X, pady=(6, 4))
+
+        self.btn_draw = ttk.Button(left, text="📊 Vẽ biểu đồ   (F5)", style="Accent.TButton", command=self.draw)
+        self.btn_draw.pack(fill=tk.X, pady=(0, 4))
         btn_row = ttk.Frame(left)
         btn_row.pack(fill=tk.X)
         ttk.Button(btn_row, text="💾 Lưu ảnh", command=self.save_image).pack(
@@ -1710,12 +2049,15 @@ class BoxplotApp(tk.Tk):
         ttk.Button(btn_row, text="📋 Copy ảnh", command=self.copy_image).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0)
         )
+        ttk.Button(btn_row, text="↺ Mặc định", command=self._reset_defaults).pack(
+            side=tk.LEFT, padx=(4, 0)
+        )
 
         right = ttk.Frame(pane, padding=(4, 6, 8, 6))
         pane.add(right, weight=1)
 
         self.status = tk.StringVar(value="")
-        self.lbl_status = ttk.Label(right, textvariable=self.status, foreground="gray")
+        self.lbl_status = ttk.Label(right, textvariable=self.status, foreground=self._muted)
         self.lbl_status.pack(side=tk.BOTTOM, anchor="w", fill=tk.X, pady=(4, 0))
 
         self.right_pane = ttk.PanedWindow(right, orient=tk.VERTICAL)
@@ -1723,6 +2065,8 @@ class BoxplotApp(tk.Tk):
 
         chart_area = ttk.Frame(self.right_pane)
         self.right_pane.add(chart_area, weight=4)
+        self._chart_area = chart_area
+        self._build_chart_tabs_bar(chart_area)
 
         view_wrap = ttk.Frame(chart_area)
         view_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -1745,6 +2089,8 @@ class BoxplotApp(tk.Tk):
         self.chart_view.bind("<Configure>", lambda e: self._sync_fig_geometry())
         self.canvas.mpl_connect("motion_notify_event", self._on_hover)
 
+        self._build_welcome_overlay(view_wrap)
+
         self._chart_menu = tk.Menu(self._canvas_widget, tearoff=0)
         self._chart_menu.add_command(label="📋 Copy ảnh   (Ctrl+Shift+C)", command=self.copy_image)
         self._chart_menu.add_command(label="💾 Lưu ảnh…", command=self.save_image)
@@ -1760,12 +2106,14 @@ class BoxplotApp(tk.Tk):
         self.toolbar.update()
 
         stats_area = ttk.Frame(self.right_pane)
+        self._stats_area = stats_area
         self.right_pane.add(stats_area, weight=1)
         s_bar = ttk.Frame(stats_area)
-        s_bar.pack(fill=tk.X, pady=(4, 2))
-        ttk.Label(s_bar, text="Thống kê mô tả:").pack(side=tk.LEFT)
-        self.lbl_stats_count = ttk.Label(s_bar, text="", foreground="gray")
+        s_bar.pack(fill=tk.X, pady=(4, 3))
+        ttk.Label(s_bar, text="Thống kê mô tả", font=self._ui_font_bold).pack(side=tk.LEFT)
+        self.lbl_stats_count = ttk.Label(s_bar, text="(bấm tiêu đề cột để sắp xếp)", foreground=self._muted)
         self.lbl_stats_count.pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(s_bar, text="💾 Xuất CSV", command=self.export_stats_csv).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(s_bar, text="📋 Copy bảng (Excel)", command=lambda: self.copy_stats(False)).pack(side=tk.RIGHT)
 
         tree_wrap = ttk.Frame(stats_area)
@@ -1775,8 +2123,11 @@ class BoxplotApp(tk.Tk):
         cols = ("Nhóm", "N", "Mean", "StDev", "Min", "Q1", "Median", "Q3", "Max")
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=6)
         for c in cols:
-            self.tree.heading(c, text=c)
-            self.tree.column(c, width=88 if c != "Nhóm" else 180, minwidth=55, anchor="center")
+            self.tree.heading(c, text=c, command=lambda col=c: self._sort_stats_col(col))
+            self.tree.column(c, width=86 if c != "Nhóm" else 190, minwidth=55,
+                             anchor="w" if c == "Nhóm" else "e")
+        self.tree.tag_configure("odd", background="#ffffff")
+        self.tree.tag_configure("even", background="#f6f8fb")
         tv_vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
         tv_hsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=tv_vsb.set, xscrollcommand=tv_hsb.set)
@@ -1788,59 +2139,412 @@ class BoxplotApp(tk.Tk):
         self._tree_menu = tk.Menu(self.tree, tearoff=0)
         self._tree_menu.add_command(label="📋 Copy toàn bộ bảng (Excel)", command=lambda: self.copy_stats(False))
         self._tree_menu.add_command(label="📋 Copy dòng đang chọn", command=lambda: self.copy_stats(True))
+        self._tree_menu.add_separator()
+        self._tree_menu.add_command(label="💾 Xuất bảng ra CSV…", command=self.export_stats_csv)
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         self._sync_fig_geometry()
+        self._sync_quick_chart_pills()
+
+    def _build_chart_tabs_bar(self, parent):
+        bar = tk.Frame(parent, bg="#e6ebf2", bd=0, pady=3, padx=4)
+        bar.pack(side=tk.TOP, fill=tk.X)
+        self._tabs_bar = bar
+
+        btn_scroll_l = ttk.Button(bar, text="‹", width=2, style="Pill.TButton",
+                                  command=lambda: self._tabs_canvas.xview_scroll(-3, "units"))
+        btn_scroll_l.pack(side=tk.LEFT, padx=(0, 2))
+        self._tabs_canvas = tk.Canvas(bar, height=30, bg="#e6ebf2", highlightthickness=0)
+        self._tabs_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tabs_inner = tk.Frame(self._tabs_canvas, bg="#e6ebf2")
+        self._tabs_win = self._tabs_canvas.create_window((0, 0), window=self._tabs_inner, anchor="nw")
+        self._tabs_inner.bind(
+            "<Configure>",
+            lambda e: self._tabs_canvas.configure(scrollregion=self._tabs_canvas.bbox("all")),
+        )
+
+        btn_scroll_r = ttk.Button(bar, text="›", width=2, style="Pill.TButton",
+                                  command=lambda: self._tabs_canvas.xview_scroll(3, "units"))
+        btn_scroll_r.pack(side=tk.LEFT, padx=(2, 4))
+
+        ttk.Button(bar, text="➕ Tab mới", style="Pill.TButton",
+                   command=self._new_chart_tab).pack(side=tk.RIGHT, padx=(2, 0))
+        ttk.Button(bar, text="❐ Nhân bản", style="Pill.TButton",
+                   command=self._duplicate_chart_tab).pack(side=tk.RIGHT, padx=(2, 0))
+
+    def _init_chart_tabs(self):
+        self._tab_seq = 1
+        tid = 1
+        self._chart_tabs = [dict(
+            id=tid,
+            title="Hình 1",
+            custom_title=False,
+            state=self.profile_to_dict(),
+            plotted=False,
+            df=self.df,
+            df_label=self._current_df_label,
+        )]
+        self._active_tab_id = tid
+        self._refresh_chart_tabs_bar()
+
+    def _find_tab(self, tid):
+        for t in self._chart_tabs:
+            if t["id"] == tid:
+                return t
+        return None
+
+    def _save_active_chart_tab(self):
+        tab = self._find_tab(self._active_tab_id)
+        if tab is not None:
+            tab["state"] = self.profile_to_dict()
+            tab["plotted"] = bool(self.plotted)
+            tab["df"] = self.df
+            tab["df_label"] = self._current_df_label
+
+    def _on_tab_drawn(self):
+        tab = self._find_tab(self._active_tab_id)
+        if tab is None:
+            return
+        tab["state"] = self.profile_to_dict()
+        tab["plotted"] = True
+        tab["df"] = self.df
+        tab["df_label"] = self._current_df_label
+        if not tab["custom_title"]:
+            ch_name = self.chart_type.get().split("(")[0].strip()
+            ys = self._selected_ys()
+            gs = [g.get() for g in self.group_cmbs if g.get() not in ("", NONE)]
+            tail = ", ".join(ys[:2]) if ys else (" / ".join(gs[:2]) if gs else "")
+            if len(ys) > 2:
+                tail += "…"
+            title = f"{ch_name}: {tail}" if tail else ch_name
+            if len(title) > 26:
+                title = title[:25] + "…"
+            tab["title"] = title
+        self._refresh_chart_tabs_bar()
+
+    def _restore_tab_df(self, df, label):
+        self.df = df
+        self._current_df_label = label or ""
+        if df is None:
+            self.lbl_file.config(text="Chưa có dữ liệu – mở file, dán từ Excel hoặc dùng dữ liệu mẫu",
+                                 foreground=self._muted)
+            self._y_all = []
+            self._y_selected = set()
+            self._x_all = []
+            self._x_selected = set()
+            self._filter_y_list()
+            self._refresh_col_cmbs()
+        else:
+            self.lbl_file.config(text=f"✓ {label} ({len(df.columns)} cột)", foreground=self._fg)
+            self._y_all = list(df.select_dtypes(include="number").columns)
+            self._filter_y_list()
+            self._refresh_col_cmbs()
+
+    def _new_chart_tab(self):
+        if self._auto_job is not None:
+            self.after_cancel(self._auto_job)
+            self._auto_job = None
+        self._save_active_chart_tab()
+        self._tab_seq += 1
+        tid = self._tab_seq
+        new_state = json.loads(json.dumps(self._default_profile))
+        cur_sel = self.profile_to_dict()["selection"]
+        new_state["selection"] = cur_sel
+        tab = dict(
+            id=tid,
+            title=f"Hình {tid}",
+            custom_title=False,
+            state=new_state,
+            plotted=False,
+            df=self.df,
+            df_label=self._current_df_label,
+        )
+        self._chart_tabs.append(tab)
+        self._active_tab_id = tid
+        self.apply_profile(tab["state"], auto_draw=False, silent_status=True)
+        self._refresh_chart_tabs_bar()
+        self._set_status(f"✓ Đã tạo tab {tab['title']} – chọn loại biểu đồ & biến rồi bấm Vẽ (F5)")
+
+    def _duplicate_chart_tab(self):
+        if self._auto_job is not None:
+            self.after_cancel(self._auto_job)
+            self._auto_job = None
+        self._save_active_chart_tab()
+        cur = self._find_tab(self._active_tab_id)
+        if cur is None:
+            return
+        self._tab_seq += 1
+        tid = self._tab_seq
+        dup = dict(
+            id=tid,
+            title=f"{cur['title']} (2)",
+            custom_title=cur["custom_title"],
+            state=json.loads(json.dumps(cur["state"])),
+            plotted=cur["plotted"],
+            df=cur["df"],
+            df_label=cur["df_label"],
+        )
+        idx = self._chart_tabs.index(cur)
+        self._chart_tabs.insert(idx + 1, dup)
+        self._active_tab_id = tid
+        self._refresh_chart_tabs_bar()
+        self._set_status(f"✓ Đã nhân bản sang tab “{dup['title']}”")
+
+    def _switch_chart_tab(self, tid):
+        if tid == self._active_tab_id:
+            return
+        tab = self._find_tab(tid)
+        if tab is None:
+            return
+        if self._auto_job is not None:
+            self.after_cancel(self._auto_job)
+            self._auto_job = None
+        self._save_active_chart_tab()
+        self._active_tab_id = tid
+        if tab["df"] is not self.df:
+            self._restore_tab_df(tab["df"], tab["df_label"])
+        self.apply_profile(tab["state"], auto_draw=tab["plotted"], silent_status=True)
+        self._refresh_chart_tabs_bar()
+        self._set_status(f"Đang xem tab “{tab['title']}”")
+
+    def _close_chart_tab(self, tid):
+        if len(self._chart_tabs) <= 1:
+            return
+        idx = next((i for i, t in enumerate(self._chart_tabs) if t["id"] == tid), None)
+        if idx is None:
+            return
+        closing_active = (tid == self._active_tab_id)
+        del self._chart_tabs[idx]
+        if closing_active:
+            nxt = self._chart_tabs[min(idx, len(self._chart_tabs) - 1)]
+            self._active_tab_id = None
+            self._switch_chart_tab(nxt["id"])
+        else:
+            self._refresh_chart_tabs_bar()
+
+    def _close_other_tabs(self, tid):
+        keep = self._find_tab(tid)
+        if keep is None:
+            return
+        if tid != self._active_tab_id:
+            self._switch_chart_tab(tid)
+        self._chart_tabs = [keep]
+        self._refresh_chart_tabs_bar()
+
+    def _rename_chart_tab(self, tid):
+        tab = self._find_tab(tid)
+        if tab is None:
+            return
+        new = simpledialog.askstring("Đổi tên tab hình", "Tên tab:", initialvalue=tab["title"], parent=self)
+        if new is not None and new.strip():
+            tab["title"] = new.strip()[:40]
+            tab["custom_title"] = True
+            self._refresh_chart_tabs_bar()
+
+    def _on_tab_right_click(self, event, tid):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="✏️ Đổi tên tab…", command=lambda: self._rename_chart_tab(tid))
+        menu.add_command(label="❐ Nhân bản tab này",
+                         command=lambda: (self._switch_chart_tab(tid), self._duplicate_chart_tab()))
+        if len(self._chart_tabs) > 1:
+            menu.add_separator()
+            menu.add_command(label="✕ Đóng tab này", command=lambda: self._close_chart_tab(tid))
+            menu.add_command(label="🗑 Đóng các tab khác", command=lambda: self._close_other_tabs(tid))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _refresh_chart_tabs_bar(self):
+        if not hasattr(self, "_tabs_inner"):
+            return
+        for w in self._tabs_inner.winfo_children():
+            w.destroy()
+        multi = len(self._chart_tabs) > 1
+        for t in self._chart_tabs:
+            active = (t["id"] == self._active_tab_id)
+            bg = "#ffffff" if active else "#d9e1ec"
+            bd_col = self._accent if active else "#c5cfdd"
+            fg = "#1557b0" if active else "#475569"
+            font = self._ui_font_bold if active else self._ui_font
+            pill = tk.Frame(self._tabs_inner, bg=bg, highlightthickness=1,
+                            highlightbackground=bd_col, padx=7, pady=3, cursor="hand2")
+            pill.pack(side=tk.LEFT, padx=(0, 4), pady=1)
+            icon = "📊 " if t["plotted"] else "○ "
+            lbl = tk.Label(pill, text=f"{icon}{t['title']}", bg=bg, fg=fg, font=font, cursor="hand2")
+            lbl.pack(side=tk.LEFT)
+            for w in (pill, lbl):
+                w.bind("<Button-1>", lambda e, tid=t["id"]: self._switch_chart_tab(tid))
+                w.bind("<Double-1>", lambda e, tid=t["id"]: self._rename_chart_tab(tid))
+                w.bind("<Button-3>", lambda e, tid=t["id"]: self._on_tab_right_click(e, tid))
+            if multi:
+                xbtn = tk.Label(pill, text=" ✕", bg=bg, fg="#64748b", font=self._ui_font, cursor="hand2")
+                xbtn.pack(side=tk.LEFT, padx=(3, 0))
+                xbtn.bind("<Button-1>", lambda e, tid=t["id"]: self._close_chart_tab(tid))
+                xbtn.bind("<Enter>", lambda e, b=xbtn: b.config(fg="#c0392b"))
+                xbtn.bind("<Leave>", lambda e, b=xbtn: b.config(fg="#64748b"))
+        self._tabs_inner.update_idletasks()
+        self._tabs_canvas.configure(scrollregion=self._tabs_canvas.bbox("all"))
+
+    def _build_welcome_overlay(self, parent):
+        card = tk.Frame(parent, bg=self._card, bd=1, relief="solid",
+                        highlightbackground=self._border, highlightthickness=1, padx=28, pady=24)
+        self._welcome_card = card
+
+        ttk.Label(card, text="📊 Mini-Minitab", style="Title.TLabel").pack(anchor="center")
+        ttk.Label(card, text="Phân tích dữ liệu & vẽ biểu đồ thống kê trực quan",
+                  style="SubTitle.TLabel").pack(anchor="center", pady=(4, 16))
+
+        steps = tk.Frame(card, bg="#f8fafc", padx=16, pady=12,
+                         highlightbackground="#e2e8f0", highlightthickness=1)
+        steps.pack(fill=tk.X, pady=(0, 18))
+        for line in (
+            "1. Nạp dữ liệu: mở file CSV/Excel, dán từ Excel (Ctrl+Shift+V), hoặc nhập vào Worksheet.",
+            "2. Chọn loại biểu đồ & các biến ở bảng bên trái (bấm trực tiếp để chọn / bỏ biến).",
+            "3. Xem biểu đồ tương tác, di chuột xem chi tiết & copy / xuất ảnh độ phân giải cao.",
+        ):
+            tk.Label(steps, text=line, bg="#f8fafc", fg=self._fg, anchor="w",
+                     justify="left", wraplength=440).pack(anchor="w", pady=2)
+
+        self._welcome_msg = ttk.Label(card, text="Bắt đầu nhanh:", style="Card.TLabel", font=self._ui_font_bold)
+        self._welcome_msg.pack(anchor="w", pady=(0, 8))
+
+        btns = tk.Frame(card, bg=self._card)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="📂 Mở CSV / Excel", style="Accent.TButton",
+                   command=self.open_file).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+        ttk.Button(btns, text="📋 Dán từ Excel",
+                   command=self.paste_from_clipboard).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=4)
+        ttk.Button(btns, text="📝 Mở Worksheet",
+                   command=self.open_worksheet).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=4)
+        ttk.Button(btns, text="✨ Dữ liệu mẫu",
+                   command=lambda: self._load_sample("sx")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
+
+        self._update_welcome_overlay()
+
+    def _update_welcome_overlay(self):
+        if not hasattr(self, "_welcome_card"):
+            return
+        if self.plotted:
+            self._welcome_card.place_forget()
+        else:
+            if self.df is not None:
+                self._welcome_msg.config(
+                    text="✓ Đã nạp dữ liệu! Chọn biến ở bên trái rồi bấm “Vẽ biểu đồ (F5)” — hoặc nạp nguồn khác:"
+                )
+            else:
+                self._welcome_msg.config(text="Bắt đầu nhanh:")
+            self._welcome_card.place(relx=0.5, rely=0.5, anchor="center")
+            self._welcome_card.tkraise()
 
     # ---- Tab 1: Dữ liệu
     def _build_data_tab(self, t):
-        bar = ttk.Frame(t)
+        src_f = ttk.LabelFrame(t, text="1. Nguồn dữ liệu", padding=6)
+        src_f.pack(fill=tk.X)
+        bar = ttk.Frame(src_f)
         bar.pack(fill=tk.X)
         ttk.Button(bar, text="📂 Mở file", command=self.open_file).pack(side=tk.LEFT, expand=True, fill=tk.X)
-        ttk.Button(bar, text="📝 Worksheet (nhập / sửa dữ liệu)", command=self.open_worksheet).pack(
-            side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
-        self.lbl_file = ttk.Label(t, text="Chưa có dữ liệu – mở file hoặc nhập vào Worksheet",
-                                  wraplength=370, foreground="gray")
-        self.lbl_file.pack(fill=tk.X, pady=(4, 10))
+        ttk.Button(bar, text="📋 Dán Excel", command=self.paste_from_clipboard).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=3)
+        ttk.Button(bar, text="📝 Worksheet", command=self.open_worksheet).pack(
+            side=tk.LEFT, expand=True, fill=tk.X)
+        self.lbl_file = ttk.Label(src_f, text="Chưa có dữ liệu – mở file, dán từ Excel hoặc dùng dữ liệu mẫu",
+                                  wraplength=365, foreground=self._muted)
+        self.lbl_file.pack(fill=tk.X, pady=(5, 0))
 
-        ttk.Label(t, text="Loại biểu đồ:").pack(anchor="w")
+        ch_f = ttk.LabelFrame(t, text="2. Loại biểu đồ", padding=6)
+        ch_f.pack(fill=tk.X, pady=(8, 0))
+        cat_row = ttk.Frame(ch_f)
+        cat_row.pack(fill=tk.X, pady=(0, 4))
+        self.chart_cat = tk.StringVar(value="Tất cả (17)")
+        for short_cat, full_cat in (
+            ("Tất cả", "Tất cả (17)"),
+            ("So sánh", "So sánh nhóm"),
+            ("Phân phối", "Phân phối"),
+            ("Tương quan", "Tương quan & Thời gian"),
+            ("Chất lượng", "Chất lượng & Phân loại"),
+        ):
+            b = ttk.Button(cat_row, text=short_cat, style="Pill.TButton",
+                           command=lambda c=full_cat: self._on_category_pick(c))
+            b.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+            self._cat_btns[full_cat] = b
+        self._cat_btns["Tất cả (17)"].config(style="PillActive.TButton")
+
         self.chart_type = self._var(tk.StringVar, "Boxplot")
-        ttk.Combobox(t, textvariable=self.chart_type, state="readonly",
-                     values=list(CHARTS)).pack(fill=tk.X)
-        self.lbl_hint = ttk.Label(t, text=CHART_HINTS["box"], foreground="gray", wraplength=360)
-        self.lbl_hint.pack(anchor="w", pady=(2, 10))
+        self.cmb_chart = ttk.Combobox(ch_f, textvariable=self.chart_type, state="readonly",
+                                      values=list(CHARTS))
+        self.cmb_chart.pack(fill=tk.X)
+        self.lbl_hint = ttk.Label(ch_f, text=CHART_HINTS["box"], style="Hint.TLabel", wraplength=355)
+        self.lbl_hint.pack(fill=tk.X, pady=(5, 0))
         self.chart_type.trace_add("write", self._update_hint)
 
-        y_hdr = ttk.Frame(t)
+        var_f = ttk.LabelFrame(t, text="3. Chọn biến vẽ", padding=6)
+        var_f.pack(fill=tk.X, pady=(8, 0))
+
+        y_hdr = ttk.Frame(var_f)
         y_hdr.pack(fill=tk.X)
-        ttk.Label(y_hdr, text="Biến cần vẽ (Y) – Ctrl/Shift để chọn nhiều:").pack(side=tk.LEFT)
+        ttk.Label(y_hdr, text="Biến số (Y) – bấm để chọn / bỏ:", font=self._ui_font_bold).pack(side=tk.LEFT)
         ttk.Button(y_hdr, text="Bỏ", width=4,
                    command=lambda: self._select_all_list(self.lst_y, False)).pack(side=tk.RIGHT)
         ttk.Button(y_hdr, text="Tất cả", width=6,
                    command=lambda: self._select_all_list(self.lst_y, True)).pack(side=tk.RIGHT, padx=(0, 2))
-        self.lst_y = tk.Listbox(t, selectmode=tk.EXTENDED, height=8, exportselection=False)
-        self.lst_y.pack(fill=tk.X)
-        self.lst_y.bind("<<ListboxSelect>>", self._auto)
-        self.btn_yorder = ttk.Button(t, text="↕ Thứ tự các biến Y (khi chọn nhiều)",
+
+        yf_row = ttk.Frame(var_f)
+        yf_row.pack(fill=tk.X, pady=(4, 2))
+        ttk.Label(yf_row, text="🔍", foreground=self._muted).pack(side=tk.LEFT, padx=(0, 4))
+        self.y_filter = tk.StringVar(value="")
+        ent_yf = ttk.Entry(yf_row, textvariable=self.y_filter)
+        ent_yf.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(yf_row, text="✕", width=3, command=lambda: self.y_filter.set("")).pack(side=tk.LEFT, padx=(2, 0))
+        self.y_filter.trace_add("write", lambda *_: self._filter_y_list())
+
+        y_wrap = ttk.Frame(var_f)
+        y_wrap.pack(fill=tk.X)
+        self.lst_y = tk.Listbox(
+            y_wrap, selectmode=tk.MULTIPLE, height=7, exportselection=False,
+            bg="#ffffff", fg=self._fg, selectbackground=self._accent, selectforeground="#ffffff",
+            highlightthickness=1, highlightbackground=self._border, highlightcolor=self._accent,
+            relief="flat", activestyle="none",
+        )
+        y_sb = ttk.Scrollbar(y_wrap, orient="vertical", command=self.lst_y.yview)
+        self.lst_y.configure(yscrollcommand=y_sb.set)
+        self.lst_y.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        y_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.lst_y.bind("<<ListboxSelect>>", self._on_y_select)
+
+        self.lbl_y_sel = ttk.Label(var_f, text="Chưa chọn biến Y", foreground=self._muted, wraplength=365)
+        self.lbl_y_sel.pack(anchor="w", pady=(3, 0))
+
+        self.btn_yorder = ttk.Button(var_f, text="↕ Thứ tự các biến Y (khi chọn nhiều)",
                                      command=self._open_y_order)
         self.btn_yorder.pack(fill=tk.X, pady=(4, 0))
         self._reg(self.btn_yorder, ALL_CH - {"pareto", "pie", "control"})
 
-        self.x_block = self._block(t, pady=(8, 0))
+        self.x_block = self._block(var_f, pady=(8, 0))
         x_hdr = ttk.Frame(self.x_block)
         x_hdr.pack(fill=tk.X)
-        ttk.Label(x_hdr, text="Biến X – Ctrl/Shift để chọn nhiều:").pack(side=tk.LEFT)
+        ttk.Label(x_hdr, text="Biến X – bấm để chọn / bỏ:", font=self._ui_font_bold).pack(side=tk.LEFT)
         ttk.Button(x_hdr, text="Bỏ", width=4,
                    command=lambda: self._select_all_list(self.lst_x, False)).pack(side=tk.RIGHT)
         ttk.Button(x_hdr, text="Tất cả", width=6,
                    command=lambda: self._select_all_list(self.lst_x, True)).pack(side=tk.RIGHT, padx=(0, 2))
-        self.lst_x = tk.Listbox(self.x_block, selectmode=tk.EXTENDED, height=4, exportselection=False)
-        self.lst_x.pack(fill=tk.X)
-        self.lst_x.bind("<<ListboxSelect>>", self._auto)
+        x_wrap = ttk.Frame(self.x_block)
+        x_wrap.pack(fill=tk.X, pady=(2, 0))
+        self.lst_x = tk.Listbox(
+            x_wrap, selectmode=tk.MULTIPLE, height=4, exportselection=False,
+            bg="#ffffff", fg=self._fg, selectbackground=self._accent, selectforeground="#ffffff",
+            highlightthickness=1, highlightbackground=self._border, highlightcolor=self._accent,
+            relief="flat", activestyle="none",
+        )
+        x_sb = ttk.Scrollbar(x_wrap, orient="vertical", command=self.lst_x.yview)
+        self.lst_x.configure(yscrollcommand=x_sb.set)
+        self.lst_x.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        x_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.lst_x.bind("<<ListboxSelect>>", self._on_x_select)
         self._reg(self.x_block, XNUM)
 
         for label, attr in (("Tô màu điểm theo biến số:", "colorvar"),
                             ("Đổi cỡ điểm theo biến số:", "sizevar")):
-            blk = self._block(t, pady=(8, 0))
+            blk = self._block(var_f, pady=(8, 0))
             ttk.Label(blk, text=label).pack(anchor="w")
             v = self._var(tk.StringVar, NONE)
             setattr(self, attr, v)
@@ -1848,30 +2552,35 @@ class BoxplotApp(tk.Tk):
             cmb.pack(fill=tk.X)
             self._col_cmbs.append(cmb)
 
-        self.group_block = self._block(t, pady=(12, 0))
-        row = ttk.Frame(self.group_block)
+        self.group_block = self._block(t, pady=(8, 0))
+        grp_card = ttk.LabelFrame(self.group_block, text="4. Phân nhóm & Tiêu đề", padding=6)
+        grp_card.pack(fill=tk.X)
+        row = ttk.Frame(grp_card)
         row.pack(fill=tk.X)
         ttk.Label(row, text="Số biến nhóm:").pack(side=tk.LEFT)
-        self.n_groups = tk.IntVar(value=2)
+        self.n_groups = tk.IntVar(value=1)
         ttk.Spinbox(
             row, from_=0, to=4, width=4, state="readonly",
             textvariable=self.n_groups, command=self._rebuild_groups,
         ).pack(side=tk.LEFT, padx=6)
-        self.group_frame = ttk.Frame(self.group_block)
+        ttk.Button(row, text="+ Thêm", width=7, command=self._add_group_slot).pack(side=tk.LEFT)
+        self.group_frame = ttk.Frame(grp_card)
         self.group_frame.pack(fill=tk.X)
         self._rebuild_groups()
         self._reg(self.group_block, USES_GROUPS)
 
-        blk = self._block(t, pady=(10, 0))
+        blk = self._block(t, pady=(8, 0))
         ttk.Label(blk, text="Với từ 2 nhóm trở lên, nhóm cuối hiển thị bằng:").pack(anchor="w")
         self.last_mode = self._var(tk.StringVar, MODE_COLOR)
         ttk.Combobox(blk, textvariable=self.last_mode, state="readonly",
                      values=[MODE_COLOR, MODE_LABEL]).pack(fill=tk.X)
 
-        ttk.Label(t, text="Tiêu đề biểu đồ:").pack(anchor="w", pady=(12, 0))
+        ttl_f = ttk.Frame(t)
+        ttl_f.pack(fill=tk.X, pady=(10, 4))
+        ttk.Label(ttl_f, text="Tiêu đề biểu đồ (trống = tự động):").pack(anchor="w")
         self.title_var = self._var(tk.StringVar, "")
-        self.ent_title = ttk.Entry(t, textvariable=self.title_var)
-        self.ent_title.pack(fill=tk.X)
+        self.ent_title = ttk.Entry(ttl_f, textvariable=self.title_var)
+        self.ent_title.pack(fill=tk.X, pady=(2, 0))
         self.ent_title.bind("<Return>", lambda e: self.draw(silent=True))
 
     # ---- Tab 2: Kiểu dáng
@@ -2244,7 +2953,7 @@ class BoxplotApp(tk.Tk):
             anchor="w", pady=(4, 0))
         self.rl_value2 = tk.StringVar(value="")
         ttk.Entry(f, textvariable=self.rl_value2).pack(fill=tk.X)
-        ttk.Label(f, text="Nhãn (trống = không ghi nhãn):").pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, text="Nhãn / ghi chú (tuỳ chọn – để trống nếu chỉ hiện số):").pack(anchor="w", pady=(4, 0))
         self.rl_label = tk.StringVar(value="")
         ttk.Entry(f, textvariable=self.rl_label).pack(fill=tk.X)
         r = self._row(f, "Kiểu nét:")
@@ -2261,9 +2970,15 @@ class BoxplotApp(tk.Tk):
         ttk.Spinbox(r, from_=0.05, to=0.8, increment=0.05, width=5, state="readonly",
                     textvariable=self.rl_alpha).pack(side=tk.LEFT, padx=6)
         r = self._row(f, "Nhãn đặt ở:")
-        self.rl_side = tk.StringVar(value="Bên phải")
-        ttk.Combobox(r, textvariable=self.rl_side, state="readonly", width=12,
-                     values=["Bên phải", "Bên trái"]).pack(side=tk.LEFT, padx=6)
+        self.rl_side = tk.StringVar(value=REF_SIDES[0])
+        ttk.Combobox(r, textvariable=self.rl_side, state="readonly", width=20,
+                     values=REF_SIDES).pack(side=tk.LEFT, padx=6)
+        self.rl_show_val = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Hiển thị giá trị số của đường", variable=self.rl_show_val).pack(
+            anchor="w", pady=(4, 0))
+        self.rl_axis_label = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Kèm tên nhãn trên trục Y (tắt = chỉ hiện số)", variable=self.rl_axis_label).pack(
+            anchor="w", pady=(2, 0))
 
         b = ttk.Frame(t)
         b.pack(fill=tk.X)
@@ -2303,7 +3018,8 @@ class BoxplotApp(tk.Tk):
             alpha = 0.2
         return dict(value=txt, value2=txt2, label=self.rl_label.get().strip(),
                     style=self.rl_style.get(), width=width, color=self.rl_color,
-                    side=self.rl_side.get(), alpha=alpha)
+                    side=self.rl_side.get(), alpha=alpha, show_val=bool(self.rl_show_val.get()),
+                    axis_label=bool(self.rl_axis_label.get()))
 
     def _rl_selected(self):
         sel = self.rl_tree.selection()
@@ -2359,7 +3075,14 @@ class BoxplotApp(tk.Tk):
         self.rl_label.set(d["label"])
         self.rl_style.set(d["style"])
         self.rl_width.set(d["width"])
-        self.rl_side.set(d["side"])
+        side = d.get("side", REF_SIDES[0])
+        if side == "Bên phải":
+            side = "Trong hình (bên phải)"
+        elif side == "Bên trái":
+            side = "Trong hình (bên trái)"
+        self.rl_side.set(side if side in REF_SIDES else REF_SIDES[0])
+        self.rl_show_val.set(bool(d.get("show_val", True)))
+        self.rl_axis_label.set(bool(d.get("axis_label", False)))
         self._set_color_attr("rl_color", d["color"])
 
     # ------------------------------------------------------ Biến nhóm động
@@ -2387,12 +3110,31 @@ class BoxplotApp(tk.Tk):
             row.pack(fill=tk.X)
             c = ttk.Combobox(row, state="readonly", values=self._group_values())
             c.set(old[i] if i < len(old) and old[i] else NONE)
-            c.bind("<<ComboboxSelected>>", self._auto)
+            c.bind("<<ComboboxSelected>>", self._on_group_changed)
             c.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ttk.Button(row, text="✕", width=3,
+                       command=lambda i=i: self._clear_group_slot(i)).pack(side=tk.LEFT, padx=(3, 0))
             ttk.Button(row, text="↕ Thứ tự", width=9,
-                       command=lambda i=i: self._open_group_order(i)).pack(side=tk.LEFT, padx=(4, 0))
+                       command=lambda i=i: self._open_group_order(i)).pack(side=tk.LEFT, padx=(3, 0))
             self.group_cmbs.append(c)
+        self._refresh_readiness()
         self._auto()
+
+    def _on_group_changed(self, *_):
+        self._refresh_readiness()
+        self._auto()
+
+    def _add_group_slot(self):
+        n = int(self.n_groups.get())
+        if n < 4:
+            self.n_groups.set(n + 1)
+            self._rebuild_groups()
+
+    def _clear_group_slot(self, idx):
+        if idx < len(self.group_cmbs):
+            self.group_cmbs[idx].set(NONE)
+            self._refresh_readiness()
+            self._auto()
 
     # ----------------------------------------------- Thứ tự & ẩn/hiện giá trị
     def _set_status(self, text, error=False):
@@ -2418,7 +3160,7 @@ class BoxplotApp(tk.Tk):
         ranks = self._ranks(col, series.unique())
         items = sorted(ranks, key=ranks.get)
         medians = None
-        ys = [self.lst_y.get(i) for i in self.lst_y.curselection()]
+        ys = self._selected_ys()
         if ys:
             tmp = self.df[[ys[0], col]].dropna()
             medians = tmp.groupby(tmp[col].map(str))[ys[0]].median().to_dict()
@@ -2433,7 +3175,7 @@ class BoxplotApp(tk.Tk):
         self._auto()
 
     def _open_y_order(self):
-        ys = [self.lst_y.get(i) for i in self.lst_y.curselection()]
+        ys = self._selected_ys()
         if len(ys) < 2:
             messagebox.showinfo("Chọn nhiều biến Y", "Hãy chọn ít nhất 2 biến Y để sắp thứ tự.")
             return
@@ -2443,6 +3185,8 @@ class BoxplotApp(tk.Tk):
 
     # ------------------------------------------------------------- Profile
     def _selected_ys(self):
+        if self._y_all:
+            return [c for c in self._y_all if c in self._y_selected]
         return [self.lst_y.get(i) for i in self.lst_y.curselection()]
 
     @staticmethod
@@ -2497,12 +3241,9 @@ class BoxplotApp(tk.Tk):
         """Chọn lại biến Y và biến nhóm theo profile. Trả về danh sách cột không tìm thấy."""
         missing = []
         ycols = sel.get("ycols", [])
-        names = [self.lst_y.get(i) for i in range(self.lst_y.size())]
-        self.lst_y.selection_clear(0, tk.END)
-        for i, n in enumerate(names):
-            if n in ycols:
-                self.lst_y.selection_set(i)
-        missing += [c for c in ycols if c not in names]
+        self._y_selected = {c for c in ycols if c in self._y_all}
+        self._filter_y_list()
+        missing += [c for c in ycols if c not in self._y_all]
         self.n_groups.set(int(sel.get("n_groups", 0)))
         self._rebuild_groups()
         cols = list(self.df.columns)
@@ -2516,12 +3257,13 @@ class BoxplotApp(tk.Tk):
                 if name not in ("", NONE):
                     missing.append(name)
         xs = sel.get("xcols") or ([sel["xcol"]] if sel.get("xcol") not in (None, "", NONE) else [])
+        self._x_selected = {x for x in xs if x in self._x_all}
         xnames = [self.lst_x.get(i) for i in range(self.lst_x.size())]
         self.lst_x.selection_clear(0, tk.END)
         for i, n in enumerate(xnames):
-            if n in xs:
+            if n in self._x_selected:
                 self.lst_x.selection_set(i)
-        missing += [x for x in xs if x not in xnames]
+        missing += [x for x in xs if x not in self._x_all]
         for key, var in (("colorvar", self.colorvar), ("sizevar", self.sizevar),
                          ("panelvar", self.panelvar)):
             name = sel.get(key, NONE)
@@ -2531,12 +3273,16 @@ class BoxplotApp(tk.Tk):
                 var.set(NONE)
                 if name not in ("", NONE):
                     missing.append(name)
+        self._update_sel_summary()
+        self._refresh_readiness()
         return missing
 
-    def apply_profile(self, d, name=None):
+    def apply_profile(self, d, name=None, auto_draw=True, silent_status=False):
         self._loading = True
         missing = []
         try:
+            if hasattr(self, "y_filter"):
+                self.y_filter.set("")
             for n in PROFILE_VARS:
                 if n in d.get("vars", {}):
                     try:
@@ -2568,17 +3314,28 @@ class BoxplotApp(tk.Tk):
         self._shown_keys = None
         self._fig_geom_cache = None
         self._sync_fig_geometry()
+        self._apply_visibility()
+        self._sync_quick_chart_pills()
+        self._refresh_readiness()
         label = f"“{name}”" if name else ""
         if self.df is None:
-            self._set_status(f"✓ Đã nạp profile {label} – hãy mở file dữ liệu để vẽ".replace("  ", " "))
+            if not silent_status:
+                self._set_status(f"✓ Đã nạp profile {label} – hãy mở file dữ liệu để vẽ".replace("  ", " "))
             return
         ch = CHARTS.get(self.chart_type.get(), "box")
-        if self._selected_ys() or (self.plotted and ch in ("pareto", "pie")):
+        if auto_draw and (self._selected_ys() or ch in ("pareto", "pie")):
             self.draw(silent=True)
-        if missing:
-            self._set_status("⚠ Không thấy cột: " + ", ".join(missing), True)
-        elif self._selected_ys():
-            self._set_status(f"✓ Đã nạp profile {label}".replace("  ", " "))
+        elif not auto_draw:
+            self.plotted = False
+            self.fig.clf()
+            self.canvas.draw_idle()
+            self._fill_stats([], [])
+            self._update_welcome_overlay()
+        if not silent_status:
+            if missing:
+                self._set_status("⚠ Không thấy cột: " + ", ".join(missing), True)
+            elif self._selected_ys():
+                self._set_status(f"✓ Đã nạp profile {label}".replace("  ", " "))
 
     def _write_profile(self, name):
         path = self._profile_dir() / f"{name}.json"
@@ -2829,10 +3586,13 @@ class BoxplotApp(tk.Tk):
         was_plotted = self.plotted
         pending = self._pending_sel if reset else None
         self.df = df
-        self.lbl_file.config(text=label, foreground="black")
-        self.lst_y.delete(0, tk.END)
-        for col in df.select_dtypes(include="number").columns:
-            self.lst_y.insert(tk.END, col)
+        self._current_df_label = label
+        self.lbl_file.config(text=f"✓ {label} ({len(df.columns)} cột)", foreground=self._fg)
+        self._y_all = list(df.select_dtypes(include="number").columns)
+        self._y_selected = set()
+        if hasattr(self, "y_filter"):
+            self.y_filter.set("")
+        self._filter_y_list()
         self.plotted = False
         if reset and pending is None:
             self.group_orders.clear()
@@ -2843,6 +3603,7 @@ class BoxplotApp(tk.Tk):
         for cmb in self.group_cmbs:
             cmb.set(NONE)
         self._refresh_col_cmbs()
+        self._x_selected = set()
         self.lst_x.selection_clear(0, tk.END)
         for v in (self.colorvar, self.sizevar, self.panelvar):
             v.set(NONE)
@@ -2860,6 +3621,9 @@ class BoxplotApp(tk.Tk):
                 self.draw(silent=True)
             if missing:
                 self._set_status("⚠ Không còn cột: " + ", ".join(missing), True)
+        self._update_sel_summary()
+        self._update_welcome_overlay()
+        self._refresh_readiness()
 
     # ------------------------------------------------------------- Worksheet
     def _sheet_alive(self):
@@ -2911,18 +3675,264 @@ class BoxplotApp(tk.Tk):
         self._sheet_df_ref = df
         if same:                      # chỉ đổi giá trị: giữ nguyên mọi lựa chọn, vẽ lại nếu đang có biểu đồ
             self.df = df
+            self._current_df_label = label
             self.lbl_file.config(text=label, foreground="black")
             self._auto()
         else:
             self._adopt_df(df, label, reset=self.df is None)
 
     # ----------------------------------------------------- QoL & Kích thước hình
-    def _select_all_list(self, lb, select=True):
-        if select:
-            lb.selection_set(0, tk.END)
-        else:
-            lb.selection_clear(0, tk.END)
+    def _filter_y_list(self):
+        if not hasattr(self, "lst_y"):
+            return
+        q = self.y_filter.get().strip().lower() if hasattr(self, "y_filter") else ""
+        shown = [c for c in self._y_all if not q or q in c.lower()]
+        self.lst_y.delete(0, tk.END)
+        for i, c in enumerate(shown):
+            self.lst_y.insert(tk.END, c)
+            if c in self._y_selected:
+                self.lst_y.selection_set(i)
+        self._update_sel_summary()
+
+    def _on_y_select(self, *_):
+        visible = [self.lst_y.get(i) for i in range(self.lst_y.size())]
+        cur = {self.lst_y.get(i) for i in self.lst_y.curselection()}
+        self._y_selected = (self._y_selected - set(visible)) | cur
+        self._update_sel_summary()
+        self._refresh_readiness()
         self._auto()
+
+    def _on_x_select(self, *_):
+        self._x_selected = {self.lst_x.get(i) for i in self.lst_x.curselection()}
+        self._refresh_readiness()
+        self._auto()
+
+    def _update_sel_summary(self):
+        if not hasattr(self, "lbl_y_sel"):
+            return
+        ys = self._selected_ys()
+        if not ys:
+            self.lbl_y_sel.config(text="Chưa chọn biến Y", foreground=self._muted)
+        else:
+            shown = ", ".join(ys[:4]) + (f" (+{len(ys) - 4})" if len(ys) > 4 else "")
+            self.lbl_y_sel.config(text=f"Đã chọn ({len(ys)}): {shown}", foreground=self._accent)
+
+    def _select_all_list(self, lb, select=True):
+        if lb is self.lst_y:
+            if select:
+                visible = [self.lst_y.get(i) for i in range(self.lst_y.size())]
+                self._y_selected.update(visible or self._y_all)
+                lb.selection_set(0, tk.END)
+            else:
+                self._y_selected.clear()
+                lb.selection_clear(0, tk.END)
+            self._update_sel_summary()
+        else:
+            if select:
+                lb.selection_set(0, tk.END)
+                self._x_selected = {lb.get(i) for i in range(lb.size())}
+            else:
+                lb.selection_clear(0, tk.END)
+                self._x_selected.clear()
+        self._refresh_readiness()
+        self._auto()
+
+    def _on_category_pick(self, cat):
+        self.chart_cat.set(cat)
+        for k, b in self._cat_btns.items():
+            b.config(style="PillActive.TButton" if k == cat else "Pill.TButton")
+        names = CHART_CATEGORIES.get(cat, list(CHARTS))
+        self.cmb_chart.config(values=names)
+        if self.chart_type.get() not in names and names:
+            self._select_chart_type(names[0])
+
+    def _select_chart_type(self, name):
+        if name not in CHARTS:
+            return
+        if hasattr(self, "cmb_chart") and name not in list(self.cmb_chart.cget("values")):
+            self._on_category_pick("Tất cả (17)")
+        self.chart_type.set(name)
+        if self.df is not None and self.plotted:
+            self.draw(silent=True)
+
+    def _sync_quick_chart_pills(self):
+        cur = self.chart_type.get() if hasattr(self, "chart_type") else "Boxplot"
+        for full, btn in self._quick_btns.items():
+            btn.config(style="PillActive.TButton" if full == cur else "Pill.TButton")
+
+    def _refresh_readiness(self):
+        if not hasattr(self, "lbl_ready"):
+            return
+        if self.df is None:
+            self.lbl_ready.config(
+                text="ℹ Chưa có dữ liệu — mở file, dán từ Excel hoặc dùng dữ liệu mẫu.",
+                style="ReadyInfo.TLabel",
+            )
+            return
+        ch = CHARTS.get(self.chart_type.get(), "box")
+        ys = self._selected_ys()
+        xs = self._selected_xs()
+        gs = [g.get() for g in self.group_cmbs if g.get() not in ("", NONE)]
+        if len(set(gs)) != len(gs):
+            self.lbl_ready.config(text="⚠ Các biến nhóm không được trùng nhau.", style="ReadyWarn.TLabel")
+            return
+        if ch in ("pareto", "pie") and not gs:
+            self.lbl_ready.config(text="⚠ Hãy chọn ít nhất 1 biến nhóm (mục 4).", style="ReadyWarn.TLabel")
+            return
+        if ch in ("heatmap", "matrix") and len(ys) < 2:
+            self.lbl_ready.config(text="⚠ Hãy chọn từ 2 biến Y trở lên.", style="ReadyWarn.TLabel")
+            return
+        if ch in ("scatter", "hexbin") and (not ys or not xs):
+            self.lbl_ready.config(text="⚠ Cần chọn cả biến Y và biến X.", style="ReadyWarn.TLabel")
+            return
+        if ch == "control" and len(ys) != 1:
+            self.lbl_ready.config(text="⚠ Control chart cần chọn đúng 1 biến Y.", style="ReadyWarn.TLabel")
+            return
+        if ch not in ("pareto", "pie", "heatmap", "matrix") and not ys:
+            self.lbl_ready.config(text="⚠ Hãy bấm chọn ít nhất 1 biến Y ở mục 3.", style="ReadyWarn.TLabel")
+            return
+        parts = []
+        if ys:
+            parts.append(f"{len(ys)} Y")
+        if xs and ch in XNUM:
+            parts.append(f"{len(xs)} X")
+        if gs and ch in USES_GROUPS:
+            parts.append(f"{len(gs)} nhóm")
+        desc = ", ".join(parts) if parts else "đủ điều kiện"
+        self.lbl_ready.config(text=f"✓ Sẵn sàng vẽ {self.chart_type.get()} ({desc})", style="ReadyOk.TLabel")
+
+    def paste_from_clipboard(self):
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            messagebox.showinfo("Clipboard trống", "Hãy sao chép một bảng dữ liệu từ Excel (Ctrl+C) rồi thử lại.")
+            return
+        rows = parse_table_text(text)
+        if not rows:
+            messagebox.showinfo("Không đọc được bảng", "Dữ liệu trong clipboard không ở dạng bảng.")
+            return
+        # Tự đoán dòng đầu là tiêu đề nếu đa số là chữ không phải số và có từ 2 dòng trở lên
+        header = False
+        if len(rows) >= 2:
+            first_num = sum(1 for c in rows[0] if parse_num(c) is not None)
+            second_num = sum(1 for c in rows[1] if parse_num(c) is not None)
+            if first_num < len(rows[0]) * 0.5 and second_num >= first_num:
+                header = True
+            else:
+                header = messagebox.askyesno("Dán từ Excel", "Dòng đầu tiên của dữ liệu là tên cột?")
+        try:
+            self.sheet.load_text_table(text, header=header)
+        except ValueError as e:
+            messagebox.showwarning("Quá lớn", str(e))
+            return
+        df, info = self.sheet.to_dataframe()
+        self._sheet_info = info
+        self._sheet_df_ref = df
+        self._adopt_df(df, f"📋 Dữ liệu dán ({len(df)} dòng)", reset=True)
+        if self._sheet_alive():
+            self.sheet_win.cur = [0, 0]
+            self.sheet_win.refresh()
+        if self._y_all and not self._selected_ys():
+            self._y_selected = {self._y_all[0]}
+            self._filter_y_list()
+            self._refresh_readiness()
+            self.draw(silent=True)
+        self._set_status(f"✓ Đã dán bảng {len(df)} dòng × {len(df.columns)} cột từ clipboard")
+
+    def _load_sample(self, kind="sx"):
+        df, label, defaults = build_sample_dataset(kind)
+        self._loading = True
+        try:
+            self.chart_type.set(defaults["chart"])
+            self._adopt_df(df, label, reset=True)
+            self._sheet_df_ref = None
+            self._reload_sheet_from_df()
+            self._apply_selection({
+                "ycols": defaults.get("y", []),
+                "n_groups": len(defaults.get("groups", [])),
+                "groups": defaults.get("groups", []),
+                "xcols": defaults.get("x", []),
+            })
+        finally:
+            self._loading = False
+        self._apply_visibility()
+        self._sync_quick_chart_pills()
+        self._refresh_readiness()
+        self.draw(silent=True)
+
+    def _toggle_stats(self):
+        if not hasattr(self, "_stats_area"):
+            return
+        if self._stats_visible:
+            self.right_pane.forget(self._stats_area)
+            self._stats_visible = False
+            self.btn_toggle_stats.config(text="◫ Hiện bảng TK")
+        else:
+            self.right_pane.add(self._stats_area, weight=1)
+            self._stats_visible = True
+            self.btn_toggle_stats.config(text="◫ Ẩn bảng TK")
+
+    def _sort_stats_col(self, col):
+        cols = list(self.tree["columns"])
+        idx = cols.index(col)
+        prev_col, prev_rev = self._stats_sort
+        rev = (not prev_rev) if prev_col == col else False
+        self._stats_sort = (col, rev)
+        items = list(self.tree.get_children())
+
+        def key(iid):
+            v = self.tree.item(iid, "values")[idx]
+            if col == "Nhóm":
+                return _natural_key(str(v))
+            try:
+                num = float(str(v))
+                return (1, 0.0) if math.isnan(num) else (0, num)
+            except ValueError:
+                return (1, 0.0)
+
+        items.sort(key=key, reverse=rev)
+        for pos, iid in enumerate(items):
+            self.tree.move(iid, "", pos)
+            self.tree.item(iid, tags=("even" if pos % 2 else "odd",))
+        for c in cols:
+            arrow = (" ▼" if rev else " ▲") if c == col else ""
+            self.tree.heading(c, text=c + arrow)
+
+    def export_stats_csv(self):
+        rows = self.tree.get_children()
+        if not rows:
+            self._set_status("⚠ Chưa có bảng thống kê để xuất", True)
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                                            initialfile="thong_ke_mo_ta.csv")
+        if not path:
+            return
+        cols = list(self.tree["columns"])
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(cols)
+            for iid in rows:
+                w.writerow(self.tree.item(iid, "values"))
+        self._set_status(f"✓ Đã xuất bảng thống kê: {os.path.basename(path)}")
+
+    def _show_shortcuts(self):
+        messagebox.showinfo(
+            "Phím tắt & Mẹo sử dụng",
+            "Phím tắt chính:\n"
+            "• Ctrl + O : Mở file CSV / Excel\n"
+            "• Ctrl + Shift + V : Dán bảng trực tiếp từ Excel\n"
+            "• Ctrl + W : Mở cửa sổ Worksheet nhập / sửa dữ liệu\n"
+            "• F5 hoặc Ctrl + Enter : Vẽ / cập nhật biểu đồ\n"
+            "• Ctrl + T : Mở tab hình mới để vẽ & giữ lại hình trước đó\n"
+            "• Ctrl + Shift + C : Copy ảnh biểu đồ dán vào Word / PPT\n"
+            "• Ctrl + Shift + S : Lưu ảnh biểu đồ\n"
+            "• Ctrl + S : Lưu profile hiện tại\n\n"
+            "Mẹo:\n"
+            "• Bấm trực tiếp vào tên biến Y hoặc X để bật/tắt (không cần giữ Ctrl).\n"
+            "• Bấm chuột phải lên biểu đồ hoặc bảng thống kê để xem thêm thao tác.\n"
+            "• Bấm tiêu đề cột trong bảng Thống kê mô tả để sắp xếp.",
+            parent=self,
+        )
 
     def _reset_y_range(self):
         self._loading = True
@@ -3095,8 +4105,10 @@ class BoxplotApp(tk.Tk):
             self._auto_job = None
         ch = CHARTS.get(self.chart_type.get(), "box")
         if self.df is not None and not self._selected_ys() and ch not in ("pareto", "pie", "heatmap", "matrix"):
-            if self.lst_y.size() == 1:
-                self.lst_y.selection_set(0)
+            if len(self._y_all) == 1:
+                self._y_selected = {self._y_all[0]}
+                self._filter_y_list()
+                self._refresh_readiness()
         try:
             self._draw(silent)
         except Exception as e:
@@ -3143,13 +4155,16 @@ class BoxplotApp(tk.Tk):
         self.lbl_hint.config(text=CHART_HINTS.get(CHARTS.get(name, "box"), ""))
         if hasattr(self, "btn_draw"):
             self.btn_draw.config(text=f"📊 Vẽ {name}   (F5)")
+        self._sync_quick_chart_pills()
+        self._refresh_readiness()
 
     def _refresh_col_cmbs(self):
         vals = self._group_values()
         for cmb in (*self._col_cmbs, *self.group_cmbs):
             cmb.config(values=vals)
+        self._x_all = list(self.df.columns) if self.df is not None else []
         self.lst_x.delete(0, tk.END)
-        for col in (self.df.columns if self.df is not None else []):
+        for col in self._x_all:
             self.lst_x.insert(tk.END, col)
 
     # ------------------------------------------------------------ điều phối
@@ -3235,8 +4250,13 @@ class BoxplotApp(tk.Tk):
                 msg += " – " + "; ".join(self._infos)
             self._set_status(msg)
         self.plotted = True
+        self._on_tab_drawn()
+        self._update_welcome_overlay()
+        self._refresh_readiness()
 
     def _selected_xs(self):
+        if self._x_all:
+            return [c for c in self._x_all if c in self._x_selected]
         return [self.lst_x.get(i) for i in self.lst_x.curselection()]
 
     def _context(self, silent):
@@ -3251,7 +4271,7 @@ class BoxplotApp(tk.Tk):
             warn("Thiếu dữ liệu", "Hãy mở file dữ liệu trước.")
             return None
         ch = CHARTS[self.chart_type.get()]
-        ycols = [self.lst_y.get(i) for i in self.lst_y.curselection()]
+        ycols = self._selected_ys()
         ycols = sorted(ycols, key=lambda y: self.y_order.index(y) if y in self.y_order else len(self.y_order))
         gs = [g.get() for g in self.group_cmbs if g.get() not in ("", NONE)]
         cols = set(self.df.columns)
@@ -4194,8 +5214,9 @@ class BoxplotApp(tk.Tk):
             return
         vv = info["vert_val"]
         allv = info.get("allv")
+        ref_extra_pad = 0.0
         if allv is not None and len(allv) and info.get("refs", True):
-            self._draw_refs(ax, vv, allv, tick_fs)
+            ref_extra_pad = self._draw_refs(ax, vv, allv, tick_fs)
         self._apply_value_axis(ax, vv, allv)
         if info.get("oth_numeric"):
             lo, hi = self._num(self.xmin), self._num(self.xmax)
@@ -4243,8 +5264,9 @@ class BoxplotApp(tk.Tk):
         show_xl = not sx or lay["is_bottom"]
         show_yl = not sy or lay["is_first"]
         pad_pts = 4 + beyond
-        ax.set_xlabel(xl if show_xl else "", fontsize=axis_fs, labelpad=pad_pts if vv else 4)
-        ax.set_ylabel(yl if show_yl else "", fontsize=axis_fs, labelpad=4 if vv else pad_pts)
+        val_pad = 4 + ref_extra_pad
+        ax.set_xlabel(xl if show_xl else "", fontsize=axis_fs, labelpad=pad_pts if vv else val_pad)
+        ax.set_ylabel(yl if show_yl else "", fontsize=axis_fs, labelpad=val_pad if vv else pad_pts)
 
         gm = self.grid_mode.get()
         ax.set_axisbelow(True)
@@ -4285,15 +5307,78 @@ class BoxplotApp(tk.Tk):
             axis.set_minor_locator(AutoMinorLocator())
             ax.tick_params(axis="y" if vv else "x", which="minor", length=3)
 
+    def _fmt_ref_num(self, v):
+        ydec = self.ydec.get()
+        if ydec != "Tự động":
+            return f"{v:.{int(ydec)}f}"
+        return f"{v:.4g}"
+
     def _draw_refs(self, ax, vv, allv, tick_fs):
-        """Đường kẻ / vùng tô tham chiếu trên trục giá trị."""
+        """Đường kẻ / vùng tô tham chiếu; mặc định đặt giá trị ngay trên trục giá trị (Y)."""
+        extra_pad = 0.0
+        fs = max(tick_fs - 1, 7)
+
+        def ref_text(lbl, val, include_label=True):
+            val_s = self._fmt_ref_num(val)
+            if include_label and lbl and show_val:
+                return f"{lbl}={val_s}"
+            if include_label and lbl:
+                return lbl
+            return val_s if show_val else ""
+
+        def draw_axis_badge(val, txt, side_mode):
+            if not txt:
+                return 0.0
+            is_right = side_mode == "Trên trục Y (phải)"
+            badge = dict(boxstyle="round,pad=0.2", fc=d["color"], ec=d["color"], alpha=0.96)
+            if vv:
+                ax.annotate(
+                    txt,
+                    xy=(1 if is_right else 0, val),
+                    xycoords=ax.get_yaxis_transform(),
+                    xytext=(6 if is_right else -6, 0),
+                    textcoords="offset points",
+                    ha="left" if is_right else "right",
+                    va="center",
+                    color="white",
+                    fontsize=fs,
+                    fontweight="bold",
+                    zorder=9,
+                    annotation_clip=False,
+                    bbox=badge,
+                    arrowprops=dict(arrowstyle="-", color=d["color"], lw=1.1, shrinkA=0, shrinkB=0),
+                )
+                return 0.0 if is_right else max(0.0, len(txt) * fs * 0.52 - 14.0)
+            ax.annotate(
+                txt,
+                xy=(val, 1 if is_right else 0),
+                xycoords=ax.get_xaxis_transform(),
+                xytext=(0, 6 if is_right else -6),
+                textcoords="offset points",
+                ha="center",
+                va="bottom" if is_right else "top",
+                color="white",
+                fontsize=fs,
+                fontweight="bold",
+                zorder=9,
+                annotation_clip=False,
+                bbox=badge,
+                arrowprops=dict(arrowstyle="-", color=d["color"], lw=1.1, shrinkA=0, shrinkB=0),
+            )
+            return 0.0 if is_right else max(0.0, fs * 1.4)
+
         for d in self.ref_lines:
             v = self._ref_value(d["value"], allv)
             if v is None:
                 continue
             v2 = self._ref_value(d["value2"], allv) if str(d.get("value2", "")).strip() else None
             ls = LINE_STYLES.get(d["style"], "--")
-            right = d["side"] == "Bên phải"
+            side = d.get("side", REF_SIDES[0])
+            if side == "Bên phải":
+                side = "Trong hình (bên phải)"
+            elif side == "Bên trái":
+                side = "Trong hình (bên trái)"
+            show_val = d.get("show_val", True)
             band = v2 is not None
             if band:
                 lo_b, hi_b = min(v, v2), max(v, v2)
@@ -4305,16 +5390,36 @@ class BoxplotApp(tk.Tk):
                 kw = dict(color=d["color"], linestyle=ls, linewidth=d["width"], zorder=2.5)
                 (ax.axhline if vv else ax.axvline)(v, **kw)
                 lv = v
-            if d["label"]:
-                box_kw = dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.7)
-                if vv:
-                    ax.text(0.995 if right else 0.005, lv, d["label"], transform=ax.get_yaxis_transform(),
-                            ha="right" if right else "left", va="center" if band else "bottom",
-                            color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+
+            if side in ("Trên trục Y (trái)", "Trên trục Y (phải)"):
+                if band:
+                    extra_pad = max(extra_pad, draw_axis_badge(lo_b, self._fmt_ref_num(lo_b), side))
+                    extra_pad = max(extra_pad, draw_axis_badge(hi_b, self._fmt_ref_num(hi_b), side))
+                    if d["label"]:
+                        box_kw = dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.78)
+                        if vv:
+                            ax.text(0.5, lv, d["label"], transform=ax.get_yaxis_transform(),
+                                    ha="center", va="center", color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                        else:
+                            ax.text(lv, 0.5, d["label"], transform=ax.get_xaxis_transform(),
+                                    ha="center", va="center", color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
                 else:
-                    ax.text(lv, 0.99 if right else 0.01, d["label"], transform=ax.get_xaxis_transform(),
-                            ha="center" if band else "left", va="top" if right else "bottom",
-                            color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                    txt = ref_text(d["label"], v, include_label=bool(d.get("axis_label", False)))
+                    extra_pad = max(extra_pad, draw_axis_badge(v, txt, side))
+            else:
+                txt = ref_text(d["label"], v, include_label=True) if not band else d["label"]
+                if txt:
+                    right = side == "Trong hình (bên phải)"
+                    box_kw = dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75)
+                    if vv:
+                        ax.text(0.995 if right else 0.005, lv, txt, transform=ax.get_yaxis_transform(),
+                                ha="right" if right else "left", va="center" if band else "bottom",
+                                color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+                    else:
+                        ax.text(lv, 0.99 if right else 0.01, txt, transform=ax.get_xaxis_transform(),
+                                ha="center" if band else "left", va="top" if right else "bottom",
+                                color=d["color"], fontsize=tick_fs, zorder=6, bbox=box_kw)
+        return extra_pad
 
     # ----------------------------------------------- chú giải, tiêu đề
     def _legend_info(self, c, ctx):
@@ -4546,13 +5651,19 @@ class BoxplotApp(tk.Tk):
 
     def _fill_stats(self, labels, data):
         self.tree.delete(*self.tree.get_children())
-        for lab, v in zip(labels, data):
+        self._stats_sort = (None, False)
+        for c in self.tree["columns"]:
+            self.tree.heading(c, text=c)
+        for idx, (lab, v) in enumerate(zip(labels, data)):
             q1, med, q3 = np.percentile(v, [25, 50, 75])
             sd = np.std(v, ddof=1) if len(v) > 1 else float("nan")
             nums = [v.mean(), sd, v.min(), q1, med, q3, v.max()]
-            self.tree.insert("", tk.END, values=[lab, len(v)] + [f"{x:.4g}" for x in nums])
+            self.tree.insert("", tk.END, values=[lab, len(v)] + [f"{x:.4g}" for x in nums],
+                             tags=("even" if idx % 2 else "odd",))
         if hasattr(self, "lbl_stats_count"):
-            self.lbl_stats_count.config(text=f"({len(labels)} nhóm)" if labels else "")
+            self.lbl_stats_count.config(
+                text=f"({len(labels)} nhóm – bấm tiêu đề cột để sắp xếp)" if labels else ""
+            )
 
     # ----------------------------------------------------------------- Lưu & Copy
     def _export_figure(self, target, **extra_kw):
